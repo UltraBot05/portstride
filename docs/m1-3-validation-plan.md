@@ -114,3 +114,24 @@ An independent provenance review read the private manifest's ordered setup, star
 A separate host-only fixture observed source mode 0640 and destination mode 0600. The source retained its timestamp, while the destination timestamp differed. The source had an extended attribute value and an ACL entry granting `readattr`; neither the observed extended attribute nor the ACL entry appeared on the destination. Source and destination allocation observations were 16 and 2,048 blocks respectively. Those block counts do not establish sparse-file semantics. This observation does not establish behavior on the APFS image or a metadata preservation guarantee. The bytes-only profile remains the approved copy profile.
 
 The ACL observation corrected an earlier parser result that had labelled the entry absent. The system listing displayed the principal as a UUID. The corrected parser observes the action and right without inferring principal identity, and treats an unrecognized format as unknown.
+
+## Image metadata observation
+
+The private manifest records the `bounded_metadata_observation` test on the retained case-insensitive APFS image. It records fixture setup, test start, exit code 0 and a postcheck pass. The test reported one pass in 0.25 seconds. The recorded source revision is `705acee005b426a38c47a8dc29ad109491419586`, and the test binary SHA-256 is `a33e2e90191e3c4ca1610d21289c77b52208e114a5eaced5588cb632d10453d5`. This is a review of recorded output, not an independent inspection or repetition.
+
+The test reported that source extended attribute and ACL setup succeeded. Its redacted observations were:
+
+| Object | Mode | Modification time | Logical bytes | Reported blocks | Extended attribute | ACL observation |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| Source file, before and after | 0640 | 946684800.0 | 1,048,576 | 16 | Fixture value present | Matches source; allow `readattr` present |
+| Destination file | 0600 | 1795346759.185968366 | 1,048,576 | 2,048 | Absent | Empty; allow `readattr` absent |
+| Source directory, before and after | 0750 | 946684800.0 | 96 | 0 | Absent | Matches source; allow `readattr` absent |
+| Destination directory | 0700 | 1795346759.231508160 | 96 | 0 | Absent | Matches source; allow `readattr` absent |
+
+Successful setup does not mean the attribute or ACL was preserved. The recorded destination file lacked both the fixture attribute and the observed source ACL entry. The directory ACL comparison does not demonstrate preservation of a nonempty directory ACL. Source and destination modes and modification times differed. Matching logical lengths and differing block counts do not establish sparse-file preservation or physical allocation semantics. These observations cover this fixture and point in time only. They do not establish durability after power loss or complete the metadata audit and filesystem matrix. The approved copy profile remains bytes-only.
+
+## Detach blocker
+
+An independent review found that the live attachment cannot yet be correlated through a complete independent APFS device hierarchy and mount mapping. `diskutil` could not contact the DiskManagement framework. The available `ioreg` output was unstructured and did not provide sufficient independent evidence of the complete hierarchy and mount mapping. The earlier backing-file and mount observations remain point-in-time evidence under the trusted-directory and no-concurrent-writer assumptions; they do not resolve this blocker.
+
+The detach stub refuses to proceed without the required correlation. No detach approval was requested, and the image remains attached and retained. Re-establish the required identity evidence before considering a separately approved detach.
