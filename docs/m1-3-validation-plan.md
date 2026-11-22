@@ -1,0 +1,91 @@
+# M1.3 real-volume validation plan
+
+Status: one fresh case-insensitive APFS image remains attached. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. No benchmark has been run on the image. M0's volume observations are not copy evidence. The full filesystem matrix and acceptance criteria remain open.
+
+## Prerequisites and lifecycle
+
+Each lifecycle action requires separate explicit approval: image creation, filesystem formatting, attachment, fixture writes, detachment and removal. Image creation with a filesystem option performs creation and formatting together, so both approvals are required before that command. This plan is not permission to execute any action. Never target a physical disk, personal directory, unrelated image or historical incident fixture.
+
+Use one fresh manifest-owned fixed-size image at a time. The existing M0 plan limits it to 6 GiB logical size, 64 MiB of ordinary fixture payload, and at least 8 GiB plus the fixture budget of host free space before creation. Monitor host usage and stop if it grows unexpectedly. Separate approval and limits are needed for any sparse source experiment. Do not create a dense multi-gigabyte file.
+
+1. Establish a new private run directory under a trusted internal-volume parent. Check owner, permissions, ancestors and ACLs, and exclude concurrent modification. Create an exclusive private manifest recording the random run identifier and descriptor-derived directory and image identities. Do not publish the manifest or absolute paths.
+2. After creation and formatting approvals, create a new image at an exclusive, previously absent path. Do not pass a device node to a formatter. Record the image's file identity and creation result. Stop on ambiguity.
+3. After attachment approval, attach only the verified image with a mountpoint inside the run directory. Parse the attachment output and correlate the live attachment and device tree independently to the manifest-owned backing file and its current identity. Check the mounted filesystem, mount flags, expected case behavior or FAT subtype, and mountpoint. A device number or volume label alone is not identity. Stop if correlation is ambiguous.
+4. After fixture-write approval, repeat the backing-file, attachment, mountpoint and filesystem checks immediately before writing. Hold and verify source and destination descriptors and their identities. Confirm the trusted-directory, ancestor, ACL and no-concurrent-writer assumptions. Record the test's actual destination and source identities and bounded allocation. Do not bypass a failed privacy or ownership check on FAT-family volumes.
+5. Record results and inspect staging disposition without altering unknown artifacts. Repeat live identity checks before a separately approved detach. If the image is busy, its identity changed, or its device tree is ambiguous, stop and retain it. After normal detachment, independently confirm no live attachment references the image.
+6. After separate removal approval, remove only the verified manifest-owned image and known run artifacts using an independently reviewed identity-checked procedure. Do not recursively remove unknown entries. If ownership or identity cannot be established, retain the artifacts for manual review.
+
+The existing job fixture records attempts but has no complete identity-checked cleanup gate. Its retained contents are not eligible for automatic cleanup. A test's private TMPDIR does not prove image identity. The two batches below used a reviewed bridge connecting the live image lifecycle to the test fixture. Do not redirect the existing suite to a mount without an appropriate reviewed bridge. Separate invocations cannot make identity checks atomic.
+
+## Evidence to collect
+
+Use production-compiled authorization, transaction, planner and orchestrator code. Record each result as pass, fail, unsupported or skipped, with real-volume or simulated provenance, OS build, architecture, filesystem, case behavior, image and mount properties, expected and observed outcome, and redacted error details. Preserve full identity evidence privately. Record dependent cases as skipped when a prerequisite fails.
+
+| Case | Required observation |
+| --- | --- |
+| Empty, binary and greater-than-1-MiB files | Compare source and destination bytes and independently calculate SHA-256. Record written, read-back and verified bytes, commit and staging disposition. |
+| Nested and empty directories; multiple files | Compare the complete expected and actual trees. Record each job outcome and partial counts. |
+| Existing destination | Confirm its original bytes and identity remain intact and no overwrite is reported. |
+| Cancellation and partial job | Record committed, failed, cancelled and unattempted items. Check sources and pre-existing outputs remain unchanged. |
+| Commit support | Record the actual no-replace syscall outcome. If unsupported, preserve the OS error and report unsupported commit; do not fall back to an overwriting rename. |
+| Source and destination identity changes | Use safe deterministic fault injection where real replacement cannot be conducted under the trusted-directory model. Label simulated evidence and do not infer disconnect or power-loss behavior. |
+| Names and case | Compare accepted ASCII subset and actual volume behavior. Report rejected names and collisions; never rename or normalize them silently. |
+| FAT32 size guard | Exercise a limit with synthetic evidence or a separately approved bounded sparse source. Record whether capacity or file-size validation triggers first. A synthetic limit is not evidence of an actual FAT32 copy. |
+| Metadata | Observe source and destination permissions, timestamps, extended attributes, ACLs, sparse allocation and directory metadata where the filesystem exposes them. Record unsupported and unknown observations. Bytes-only is the approved profile; no metadata preservation is promised. |
+
+Repeat the matrix for case-insensitive APFS, case-sensitive APFS, FAT32 and exFAT. Verify actual filesystem properties rather than relying on labels. The current transaction exposes an OS error for unsupported rename rather than a structured `COMMIT_UNSUPPORTED` issue code; document the observed error accurately and do not claim that the proposed external issue schema exists.
+
+## Benchmark protocol
+
+Use bounded many-small-file, nested, mixed-size and sequential-file workloads, including empty entries. Keep the total fixture payload within the approved limit, including simultaneous source, destination and staging allocation. Use fresh destination names for each run and account for accumulated outputs. Record exact counts and logical bytes, OS and hardware, image format and backing storage, mount properties, warm-up, all raw elapsed times and median, minimum, maximum and variability. State whether timing includes planning, staging sync, readback verification and commit. Independently verify every destination and source after measurement. Record uncontrolled cache state and do not describe results as cold-cache measurements.
+
+Compare a system copy tool only with equivalent workload, conflict, metadata and integrity semantics. Otherwise label the result contextual and explain the differences. Do not report concurrency gains from this sequential implementation.
+
+A host-only benchmark test passed once. Reproducible raw measurements were not retained. It is not an M1.3 image timing result and does not satisfy this benchmark protocol.
+
+## Acceptance
+
+Keep M1.3 open until the real-volume matrix, integrity and source-preservation checks, benchmark records, independent review, and required workspace verification are complete. Report failures, skips, retained artifacts and cleanup status. Recommend a separate M1 acceptance review after M1.3 passes; do not start M2 automatically.
+
+## Creation-only preparation
+
+At creation preparation time, the draft helper in `tools/m13_image_create.py` had not yet been independently reviewed. Before use, it must create an unpredictable mode-0700 run directory exclusively beneath a verified trusted parent, hold its directory descriptor and create a mode-0600 manifest exclusively. The manifest must record the parent, root and manifest device and inode identities before starting the image command. The helper must reject an existing image path, check available host space, invoke the image utility with an argument array and no overwrite or attach option, and record exit status and the image's no-follow identity and allocation after the command. A failed command or an unverifiable result leaves the entire run untouched for manual review. The helper must never detach or remove an image.
+
+The local `hdiutil create -help` lists `UDIF` and `APFS` and an explicit `-attach` option. It does not establish whether APFS initialization uses a transient internal attachment. That question needs resolution against the scope of the owner's approval before invoking the utility. An image creation result alone does not prove the case behavior or the identity of any later mounted volume. Revalidate those after separately approved attachment.
+
+## First image creation evidence
+
+The approved creation command returned exit status 0 for a new image initialized with the APFS option. The private manifest records 6,442,450,944 bytes of file length and the same number of allocated bytes, with descriptor-derived identities for the parent, run directory, manifest and image. These records are private and are not published. Creation does not establish the actual filesystem case behavior, live attachment identity, copy support or cleanup eligibility. The image remains retained.
+
+At this creation-only stage, the draft plist correlation helper in `tools/m13_attachment_evidence.py` had only been used with synthetic attachment records. It is not an attachment procedure and does not itself establish backing-file identity, mounted filesystem properties, source or destination trust, or permission to write or detach. The actual APFS plist schema and device-tree correlation still required validation. The attach-only helper in `tools/m13_attach.py` had not yet been executed and required independent review and separate attachment approval. Attachment followed later as recorded below; it did not grant permission to write or detach.
+
+## First mounted image observations and fixture bridge
+
+After separate attachment approval, the image was attached. A read-only `hdiutil info` observation found one attachment whose backing path matched the manifest-owned image. Its live entity list included the mounted APFS volume. A fresh no-follow image stat matched the manifest's file identity and recorded size. The mount listing identified APFS with local, nodev, nosuid, journaled, noowners and nobrowse flags. A descriptor-based `_PC_CASE_SENSITIVE` query returned 0. These observations are point-in-time evidence under the trusted-directory and no-concurrent-writer assumptions. `diskutil info` could not contact the DiskManagement framework, so volume UUID and its independent properties remain unverified. At that observation, no transfer or fixture write had yet been performed on the image.
+
+The existing Rust tests select their temporary parent through `TMPDIR`; they do not validate the image backing or attachment. A safe bridge must first revalidate the private manifest, the backing file identity, live attachment and mount identity, filesystem and trust assumptions. It must then, after separate fixture-write approval, exclusively create and hold a mode-0700 temporary parent on the verified mount and revalidate its identity. The bridge must run only individually reviewed exact test names from an already built test binary, with `TMPDIR` set to that parent and one test thread. Building with `TMPDIR` on the image could create unrelated build temporaries and is outside this bounded test plan. The bridge must capture each test's output, exit status and fixture ledger, and check source and destination evidence independently. A test that cleans a fixture is excluded until its removal is separately authorized. Unexpected mount, image, directory or manifest identities stop the run; no automatic retry, detach or cleanup follows.
+
+At this preparation stage the draft bridge in `tools/m13_fixture_bridge.py` had not been independently reviewed or run. Do not run existing tests against the mount merely by setting `TMPDIR`. Its selected tests do not invoke fixture cleanup, but a failed transaction can remove its own identified staging file; the approval must cover that behavior. In particular, a test's own hash comparison is evidence of its selected file, not a complete independent source-tree or metadata audit. Whole-matrix coverage and benchmark results remain open.
+
+## Initial copy results and proposed next batch
+
+Two separately approved tests completed successfully on the first mounted APFS image. The single-file test copied an empty file and a binary file larger than the 1 MiB buffer, checked the transaction's verified counts and digest, and compared source and output bytes. The tree test copied a nested binary file and created an empty directory; it compared bytes and used the system SHA-256 tool on the source and destination. The test process reported one pass for each exact test. These are narrow results on one image, not a completed filesystem matrix, a source-tree metadata audit, or benchmark evidence. The fixture parents and image remain retained.
+
+The next batch was proposed for the existing destination conflict, partial job after a conflict, cancellation during a transaction, and 200 small files with one file slightly larger than 1 MiB. The existing tests exercise the production provider, transaction and orchestrator and retain their fixtures. The cancellation test can remove the transaction's own identified staging entry. Those fixture writes and stage removal received separate explicit approval. The small-file test checks expected destination bytes and the transaction's verified-byte accounting; it does not independently hash every file. The later independent check is recorded below; a complete source-tree audit remains open.
+
+The draft bridge's `next` batch requires the prior batch to have recorded both exact successes under the same reviewed binary digest, revision and mount identity. It creates a fresh fixture parent rather than reusing the old one. At proposal time the expanded allowlist and manifest transition required independent review before execution. An interrupted or unexpected manifest state stops the bridge without automatic cleanup.
+
+## Approved next batch results
+
+The four approved exact tests ran on the retained case-insensitive APFS image using the pinned test binary and revision. The private manifest records a start and pass for each test; each process reported one test passed. These are real-volume observations under the bridge's trusted-directory and no-concurrent-writer assumptions. Identity, attachment, filesystem and resource checks are point-in-time observations. The ACL assumption was not independently established.
+
+| Test | Observed assertions |
+| --- | --- |
+| Existing final entry | Authorization rejected the conflict; the test read the original destination and source bytes back unchanged. It did not independently verify the destination's identity. |
+| Conflict after a prior commit | The job reported one committed, one failed and one unattempted item, with one byte written and verified. The test checked the conflicting output and all three sources, and confirmed the unattempted output was absent. |
+| Cancellation inside a transaction | A deterministic test hook set cancellation before a write in the second transaction. The test reported one committed, one cancelled transaction and one unattempted item, checked the cancelled output was absent and read back that source. This is simulated cancellation on a real filesystem, not a disconnect or crash test. |
+| 200 small files and one larger file | The test reported 201 commits and 1,048,793 verified bytes and compared each output to its expected bytes. It did not independently hash every source and destination or audit the complete source tree. |
+
+The manifest retains test output and fixture identities. The image remains attached, and the fixture parents remain retained. These passes do not establish metadata preservation, durable storage after power loss, full independent integrity and source-preservation evidence, benchmark results, or compatibility with the remaining filesystem variants. No cleanup or detach is implied by these results.
+
+An independent read-only checker subsequently compared bytes and SHA-256 digests for 206 source and destination file pairs, including the 200 small files and the larger file. It used no-follow descriptor identities and checked identities before and after reading. It also observed the nested and empty directories. The intentionally conflicting destination was excluded from equality comparisons because its contents were expected to differ. These checks describe the retained files at the time of inspection; they do not independently establish the original source contents or durability after power loss. They do not complete the metadata audit or remaining filesystem matrix.

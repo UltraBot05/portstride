@@ -617,6 +617,149 @@ mod tests {
         (root, source, destination)
     }
     #[test]
+    #[ignore = "requires separate review and fixture-write authorization"]
+    fn bounded_sequential_benchmark_evidence() {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::Instant;
+
+        fn tree(root: &Path, relative: &Path, entries: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(root.join(relative)).unwrap() {
+                let entry = entry.unwrap();
+                let path = relative.join(entry.file_name());
+                let kind = entry.file_type().unwrap();
+                assert!(
+                    kind.is_dir() || kind.is_file(),
+                    "unexpected entry: {path:?}"
+                );
+                entries.push(path.clone());
+                if kind.is_dir() {
+                    tree(root, &path, entries);
+                }
+            }
+        }
+
+        // Each run owns a fresh fixture root: one warm-up and three measured runs.
+        for workload in ["small", "nested", "mixed", "sequential"] {
+            let mut files = Vec::new();
+            let mut directories = Vec::new();
+            if workload == "nested" {
+                directories.extend(["nested", "nested/empty"]);
+            }
+            let sizes: Vec<usize> = match workload {
+                "small" => vec![32; 100],
+                "nested" => vec![0, 128, 4096],
+                "mixed" => vec![0, 17, 4096, 65536, 1024 * 1024 + 17],
+                "sequential" => vec![4 * 1024 * 1024],
+                _ => unreachable!(),
+            };
+            for (i, size) in sizes.into_iter().enumerate() {
+                let name = if workload == "nested" {
+                    format!("nested/file{i:03}")
+                } else {
+                    format!("file{i:03}")
+                };
+                let bytes: Vec<u8> = (0..size).map(|n| (n.wrapping_add(i) % 251) as u8).collect();
+                files.push((name, bytes));
+            }
+            let total: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+            let digest = |path: &Path| {
+                let output = std::process::Command::new("/usr/bin/shasum")
+                    .arg("-a")
+                    .arg("256")
+                    .arg(path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "shasum failed: {:?}",
+                    output.status
+                );
+                output.stdout[..64].to_vec()
+            };
+            let mut times = Vec::new();
+            for run in 0..4 {
+                let (root, source, destination) = setup();
+                let source_path = root.join("source");
+                let destination_path = root.join("destination");
+                for directory in &directories {
+                    create_fixture_dir(&root, &source_path.join(directory));
+                }
+                for (name, bytes) in &files {
+                    create_fixture_file(&root, &source_path.join(name), bytes);
+                }
+                let original: Vec<_> = files
+                    .iter()
+                    .map(|(name, _)| digest(&source_path.join(name)))
+                    .collect();
+                let mut expected_tree = Vec::new();
+                tree(&source_path, Path::new(""), &mut expected_tree);
+                expected_tree.sort();
+                let start = Instant::now();
+                let plan = crate::job_plan::plan_tree(&source, &destination, CONVENTIONAL).unwrap();
+                let result =
+                    run_fixture_job(&root, source, destination, plan, &AtomicBool::new(false));
+                let elapsed = start.elapsed();
+                assert!(result.success(), "{workload} run {run}: {result:?}");
+                let summary = result.summary();
+                assert_eq!(summary.committed, files.len());
+                assert_eq!(summary.written, total as u128);
+                assert_eq!(summary.verified, total as u128);
+                assert_eq!(summary.directories_created, directories.len());
+                for path in [&source_path, &destination_path] {
+                    let mut actual = Vec::new();
+                    tree(path, Path::new(""), &mut actual);
+                    actual.sort();
+                    assert_eq!(
+                        actual, expected_tree,
+                        "unexpected tree for {workload} run {run}"
+                    );
+                }
+                for directory in &directories {
+                    assert!(destination_path.join(directory).is_dir());
+                }
+                for (i, (name, bytes)) in files.iter().enumerate() {
+                    let source_file = source_path.join(name);
+                    let destination_file = destination_path.join(name);
+                    assert_eq!(std::fs::read(&source_file).unwrap(), *bytes);
+                    assert_eq!(std::fs::read(&destination_file).unwrap(), *bytes);
+                    assert_eq!(digest(&source_file), original[i]);
+                    assert_eq!(digest(&destination_file), original[i]);
+                    let source_meta = std::fs::metadata(&source_file).unwrap();
+                    let destination_meta = std::fs::metadata(&destination_file).unwrap();
+                    println!(
+                        "metadata workload={workload} run={run} file={name} source_mode={:o} destination_mode={:o} source_mtime={}.{} destination_mtime={}.{} source_blocks={} destination_blocks={}",
+                        source_meta.mode(),
+                        destination_meta.mode(),
+                        source_meta.mtime(),
+                        source_meta.mtime_nsec(),
+                        destination_meta.mtime(),
+                        destination_meta.mtime_nsec(),
+                        source_meta.blocks(),
+                        destination_meta.blocks()
+                    );
+                }
+                println!(
+                    "benchmark workload={workload} run={run} warmup={} files={} bytes={total} elapsed_ns={} planning_sync_readback_commit_included=true",
+                    run == 0,
+                    files.len(),
+                    elapsed.as_nanos()
+                );
+                if run > 0 {
+                    times.push(elapsed.as_nanos());
+                }
+            }
+            times.sort_unstable();
+            println!(
+                "benchmark_summary workload={workload} min_ns={} median_ns={} max_ns={} range_ns={}",
+                times[0],
+                times[1],
+                times[2],
+                times[2] - times[0]
+            );
+        }
+    }
+
+    #[test]
     fn nested_tree_and_empty_directory_are_created() {
         let (root, source, destination) = setup();
         create_fixture_dir(&root, &root.join("source/nested"));
