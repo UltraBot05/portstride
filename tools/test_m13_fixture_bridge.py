@@ -5,6 +5,34 @@ import m13_fixture_bridge as bridge
 
 
 class BridgeTests(unittest.TestCase):
+    def test_metadata_cannot_use_benchmark_approval(self):
+        args = ['bridge', '/run', '/binary', '--batch', 'metadata', '--execute-approved-benchmark-fixture-writes', '--reviewed-sha256', 'a' * 64, '--reviewed-revision', 'b' * 40]
+        with mock.patch.object(sys, 'argv', args), mock.patch.object(bridge, 'run') as run:
+            bridge.main()
+        self.assertFalse(run.call_args.args[2])
+
+    def test_metadata_is_exact_ignored_and_nocapture(self):
+        result = bridge.subprocess.CompletedProcess([], 0, b'test result: ok. 1 passed; 0 failed', b'')
+        with mock.patch.object(bridge.subprocess, 'run', return_value=result) as execute:
+            bridge.run_test('/binary', '/tmp/fixture', bridge.METADATA_TESTS[0])
+        self.assertEqual(execute.call_args.args[0], ['/binary', bridge.METADATA_TESTS[0], '--exact', '--test-threads=1', '--ignored', '--nocapture'])
+
+    def test_metadata_prior_requires_pinned_completed_benchmark(self):
+        records = [{'state': 'prepared'}] * 5
+        records += [{'state': 'fixture_setup_started', 'binary_sha256': bridge.PRIOR_DIGEST, 'source_revision': bridge.PRIOR_REVISION, 'mount': [7, 2]}, {'state': 'fixture_parent_created', 'name': 'portstride-test-parent-' + 'c' * 32, 'identity': [7, 16]}]
+        for name in bridge.TESTS:
+            records.extend([{'state': 'test_started', 'test': name}, {'state': 'test_passed', 'test': name}])
+        records += [{'state': 'fixture_setup_started', 'batch': 'next', 'binary_sha256': bridge.PRIOR_DIGEST, 'source_revision': bridge.PRIOR_REVISION, 'mount': [7, 2]}, {'state': 'fixture_parent_created', 'name': 'portstride-test-parent-' + 'd' * 32, 'identity': [7, 17]}]
+        for name in bridge.NEXT_TESTS:
+            records.extend([{'state': 'test_started', 'test': name}, {'state': 'test_passed', 'test': name}])
+        records += [{'state': 'fixture_setup_started', 'batch': 'benchmark', 'binary_sha256': 'a' * 64, 'source_revision': 'b' * 40, 'mount': [7, 2]}, {'state': 'fixture_parent_created', 'name': 'portstride-test-parent-' + 'e' * 32, 'identity': [7, 18]}, {'state': 'test_started', 'test': bridge.BENCHMARK_TESTS[0]}, {'state': 'test_finished_pending_verification', 'test': bridge.BENCHMARK_TESTS[0], 'exit_code': 0, 'stdout': 'timings', 'stderr': ''}, {'state': 'test_passed', 'test': bridge.BENCHMARK_TESTS[0]}]
+        self.assertEqual(len(bridge.validate_metadata_prior(records, [7, 2], 'a' * 64, 'b' * 40)), 3)
+        for broken in (records[:-1], records + [{'state': 'unexpected'}]):
+            with self.assertRaises(ValueError):
+                bridge.validate_metadata_prior(broken, [7, 2], 'a' * 64, 'b' * 40)
+        with self.assertRaises(ValueError):
+            bridge.validate_metadata_prior(records, [7, 2], 'f' * 64, 'b' * 40)
+
     def test_benchmark_output_recorded_before_postcheck_and_no_pass_on_identity_failure(self):
         result = bridge.subprocess.CompletedProcess([], 0, b'raw timing', b'fixture output')
         events = []

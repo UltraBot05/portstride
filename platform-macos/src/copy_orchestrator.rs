@@ -616,6 +616,231 @@ mod tests {
         let destination = open_dir(&root.join("destination")).unwrap();
         (root, source, destination)
     }
+    fn acl_allows_readattr(entry: &str) -> Option<bool> {
+        let mut fields = entry.split_whitespace();
+        let index = fields.next()?;
+        if !index.ends_with(':') {
+            return None;
+        }
+        let _principal = fields.next()?;
+        let action = fields.next()?;
+        let rights = fields.next()?;
+        if action != "allow" && action != "deny" {
+            return None;
+        }
+        Some(action == "allow" && rights.split(',').any(|right| right == "readattr"))
+    }
+    #[test]
+    fn acl_observation_recognizes_unresolved_principal() {
+        assert_eq!(
+            acl_allows_readattr("0: ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C allow readattr"),
+            Some(true)
+        );
+        assert_eq!(
+            acl_allows_readattr("0: group:everyone allow read,readattr"),
+            Some(true)
+        );
+        assert_eq!(
+            acl_allows_readattr("0: group:everyone deny readattr"),
+            Some(false)
+        );
+        assert_eq!(
+            acl_allows_readattr("0: group:everyone allow writeattr"),
+            Some(false)
+        );
+        assert_eq!(acl_allows_readattr("unrecognized"), None);
+    }
+    #[test]
+    #[ignore = "requires separate review and fixture-write authorization"]
+    fn bounded_metadata_observation() {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::process::Command;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        // These commands receive fixed arguments and a fixture-owned path, never a shell.
+        fn command(program: &str, args: &[&str], path: &Path) -> Option<String> {
+            let output = Command::new(program).args(args).arg(path).output().ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        fn xattr(path: &Path) -> &'static str {
+            match command("/usr/bin/xattr", &[], path) {
+                Some(list) if list.lines().any(|line| line == "org.portstride.fixture") => {
+                    match command("/usr/bin/xattr", &["-p", "org.portstride.fixture"], path) {
+                        Some(value) if value.trim_end_matches('\n') == "fixture-value" => {
+                            "fixture_value"
+                        }
+                        Some(_) => "different_value",
+                        None => "unknown",
+                    }
+                }
+                Some(_) => "absent",
+                None => "unknown",
+            }
+        }
+        fn acl(path: &Path) -> Option<Vec<String>> {
+            command("/bin/ls", &["-led"], path).map(|list| {
+                list.lines()
+                    .skip(1)
+                    .map(|line| line.trim().to_owned())
+                    .filter(|line| !line.is_empty())
+                    .collect()
+            })
+        }
+        fn observation(label: &str, path: &Path, source_acl: Option<&[String]>) {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            let entries = acl(path);
+            let acl_state = match (&entries, source_acl) {
+                (Some(entries), Some(source)) if entries.as_slice() == source => "matches_source",
+                (Some(entries), _) if entries.is_empty() => "empty",
+                (Some(_), _) => "different_or_uncompared",
+                (None, _) => "unknown",
+            };
+            let fixture_acl = match &entries {
+                Some(entries)
+                    if entries
+                        .iter()
+                        .any(|line| acl_allows_readattr(line) == Some(true)) =>
+                {
+                    "present"
+                }
+                Some(entries)
+                    if entries
+                        .iter()
+                        .any(|line| acl_allows_readattr(line).is_none()) =>
+                {
+                    "unknown"
+                }
+                Some(_) => "absent",
+                None => "unknown",
+            };
+            println!(
+                "metadata_observation object={label} mode={:o} mtime={}.{} logical={} blocks={} xattr={} acl={} allow_readattr_acl={}",
+                meta.mode() & 0o7777,
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.len(),
+                meta.blocks(),
+                xattr(path),
+                acl_state,
+                fixture_acl
+            );
+        }
+        fn sha256(path: &Path) -> String {
+            let output =
+                command("/usr/bin/shasum", &["-a", "256"], path).expect("shasum must succeed");
+            let digest = output
+                .split_whitespace()
+                .next()
+                .expect("shasum must produce a digest");
+            assert!(
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid shasum digest"
+            );
+            digest.to_owned()
+        }
+
+        let (root, source, destination) = setup();
+        let source_dir = root.join("source/nested");
+        let source_file = source_dir.join("sparse");
+        let destination_dir = root.join("destination/nested");
+        let destination_file = destination_dir.join("sparse");
+        create_fixture_dir(&root, &source_dir);
+        create_fixture_file(&root, &source_file, b"start");
+        let parent = open_dir(&source_dir).unwrap();
+        let mut file = File::from(
+            fs::openat(
+                &parent,
+                "sparse",
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        let held = fs::fstat(&file).unwrap();
+        let named = fs::statat(&parent, "sparse", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(id(&held), id(&named), "fixture file identity changed");
+        file.set_len(1024 * 1024).unwrap();
+        file.seek(SeekFrom::Start(1024 * 1024 - 3)).unwrap();
+        file.write_all(b"end").unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o640))
+            .unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(946_684_800);
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let dir = File::from(open_dir(&source_dir).unwrap());
+        dir.set_permissions(std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        dir.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let xattr_setup = command(
+            "/usr/bin/xattr",
+            &["-w", "org.portstride.fixture", "fixture-value"],
+            &source_file,
+        )
+        .is_some();
+        let acl_setup = command(
+            "/bin/chmod",
+            &["+a", "everyone allow readattr"],
+            &source_file,
+        )
+        .is_some();
+        println!(
+            "metadata_setup xattr={} acl={}",
+            if xattr_setup { "succeeded" } else { "unknown" },
+            if acl_setup { "succeeded" } else { "unknown" }
+        );
+        assert_eq!(
+            id(&held),
+            id(&fs::statat(&parent, "sparse", AtFlags::SYMLINK_NOFOLLOW).unwrap()),
+            "fixture file identity changed during setup"
+        );
+        let file_acl = acl(&source_file);
+        let directory_acl = acl(&source_dir);
+        observation("source_file_before", &source_file, file_acl.as_deref());
+        observation(
+            "source_directory_before",
+            &source_dir,
+            directory_acl.as_deref(),
+        );
+        let source_digest = sha256(&source_file);
+        let before = std::fs::read(&source_file).unwrap();
+        let plan = crate::job_plan::plan_tree(&source, &destination, CONVENTIONAL).unwrap();
+        let result = run_fixture_job(&root, source, destination, plan, &AtomicBool::new(false));
+        assert!(result.success(), "metadata fixture copy failed: {result:?}");
+        assert!(result.outcomes.iter().any(|item| matches!(&item.outcome, Outcome::Committed(done, true, _) if matches!(done.metadata, crate::copy_transaction::MetadataProfile::BytesOnly))));
+        assert_eq!(
+            std::fs::read(&source_file).unwrap(),
+            before,
+            "source bytes changed"
+        );
+        assert_eq!(
+            std::fs::read(&destination_file).unwrap(),
+            before,
+            "destination bytes differ"
+        );
+        assert_eq!(sha256(&source_file), source_digest, "source digest changed");
+        assert_eq!(
+            sha256(&destination_file),
+            source_digest,
+            "destination digest differs"
+        );
+        observation("source_file_after", &source_file, file_acl.as_deref());
+        observation("destination_file", &destination_file, file_acl.as_deref());
+        observation(
+            "source_directory_after",
+            &source_dir,
+            directory_acl.as_deref(),
+        );
+        observation(
+            "destination_directory",
+            &destination_dir,
+            directory_acl.as_deref(),
+        );
+    }
     #[test]
     #[ignore = "requires separate review and fixture-write authorization"]
     fn bounded_sequential_benchmark_evidence() {

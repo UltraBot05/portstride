@@ -1,6 +1,6 @@
 # M1.3 real-volume validation plan
 
-Status: one fresh case-insensitive APFS image remains attached. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. No benchmark has been run on the image. M0's volume observations are not copy evidence. The full filesystem matrix and acceptance criteria remain open.
+Status: one fresh case-insensitive APFS image remains attached. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The full filesystem matrix and acceptance criteria remain open.
 
 ## Prerequisites and lifecycle
 
@@ -86,6 +86,31 @@ The four approved exact tests ran on the retained case-insensitive APFS image us
 | Cancellation inside a transaction | A deterministic test hook set cancellation before a write in the second transaction. The test reported one committed, one cancelled transaction and one unattempted item, checked the cancelled output was absent and read back that source. This is simulated cancellation on a real filesystem, not a disconnect or crash test. |
 | 200 small files and one larger file | The test reported 201 commits and 1,048,793 verified bytes and compared each output to its expected bytes. It did not independently hash every source and destination or audit the complete source tree. |
 
-The manifest retains test output and fixture identities. The image remains attached, and the fixture parents remain retained. These passes do not establish metadata preservation, durable storage after power loss, full independent integrity and source-preservation evidence, benchmark results, or compatibility with the remaining filesystem variants. No cleanup or detach is implied by these results.
+The manifest retains test output and fixture identities. The image remains attached, and the fixture parents remain retained. These passes do not establish metadata preservation, durable storage after power loss, full independent integrity and source-preservation evidence, or compatibility with the remaining filesystem variants. No cleanup or detach is implied by these results.
 
 An independent read-only checker subsequently compared bytes and SHA-256 digests for 206 source and destination file pairs, including the 200 small files and the larger file. It used no-follow descriptor identities and checked identities before and after reading. It also observed the nested and empty directories. The intentionally conflicting destination was excluded from equality comparisons because its contents were expected to differ. These checks describe the retained files at the time of inspection; they do not independently establish the original source contents or durability after power loss. They do not complete the metadata audit or remaining filesystem matrix.
+
+## Bounded image benchmark
+
+The approved benchmark test passed on the same case-insensitive APFS image. The private manifest records one test passed, zero failed, and a 39.12 second test duration. The test used a debug build and sequential execution. The host reported macOS 27.2.1 build 26B131 on arm64. The image is a fixed-size 6 GiB image on the host filesystem. The backing storage's physical topology was not verified. Mount flags and the limits of attachment verification are recorded above.
+
+Each workload used a fresh fixture root for one warm-up and three measured runs. Source hashing before each timed run and the warm-up affected cache state; cache state was uncontrolled. The elapsed time includes planning, staging sync, readback verification and commit, but excludes fixture creation and the test's subsequent comparisons. No system-copy comparison was made. These debug, warm-cache-affected results are not a cold-cache measurement or a release-performance claim.
+
+Times below are nanoseconds in run order. Minimum, median, maximum and range exclude the warm-up. Throughput divides the test's verified logical bytes by median elapsed time, in bytes per second. It is an end-to-end rate for this workload, not a device bandwidth measurement.
+
+| Workload | Files | Verified bytes per run | Warm-up | Measured runs | Min / median / max | Range | Median verified bytes/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| Small | 100 | 3,200 | 4,216,731,625 | 4,231,343,500; 4,220,419,250; 4,254,591,208 | 4,220,419,250 / 4,231,343,500 / 4,254,591,208 | 34,171,958 | 756.26 |
+| Nested | 3 | 4,224 | 151,718,334 | 156,289,458; 142,619,541; 145,114,708 | 142,619,541 / 145,114,708 / 156,289,458 | 13,669,917 | 29,108.01 |
+| Mixed | 5 | 1,118,242 | 268,126,167 | 272,809,666; 269,906,917; 266,685,750 | 266,685,750 / 269,906,917 / 272,809,666 | 6,123,916 | 4,143,065.37 |
+| Sequential | 1 | 4,194,304 | 347,201,958 | 350,306,583; 348,543,083; 349,981,125 | 348,543,083 / 349,981,125 / 350,306,583 | 1,763,500 | 11,984,372.01 |
+
+The nested workload included two directories, one empty, and an empty file. The mixed workload also included an empty file. After timing, the test compared each source and destination to its generated bytes and to the source's pre-run SHA-256 digest, and compared both trees with the expected tree. These checks used the test process and system `shasum`; the separate 206-pair audit above did not cover these benchmark fixtures. A separate post-run audit, full metadata observations, remaining filesystem variants and acceptance review remain open. The image and fixtures remain retained.
+
+An independent provenance review read the private manifest's ordered setup, start, pending result with exit code zero, and postcheck pass records. It reviewed the recorded source revision and binary digest and counted 16 benchmark runs and 436 metadata records. This was a review of recorded evidence, not an independent benchmark repetition or inspection of the mounted artifacts. It does not replace the pending post-run audit.
+
+## Host-only metadata observation
+
+A separate host-only fixture observed source mode 0640 and destination mode 0600. The source retained its timestamp, while the destination timestamp differed. The source had an extended attribute value and an ACL entry granting `readattr`; neither the observed extended attribute nor the ACL entry appeared on the destination. Source and destination allocation observations were 16 and 2,048 blocks respectively. Those block counts do not establish sparse-file semantics. This observation does not establish behavior on the APFS image or a metadata preservation guarantee. The bytes-only profile remains the approved copy profile.
+
+The ACL observation corrected an earlier parser result that had labelled the entry absent. The system listing displayed the principal as a UUID. The corrected parser observes the action and right without inferring principal identity, and treats an unrecognized format as unknown.

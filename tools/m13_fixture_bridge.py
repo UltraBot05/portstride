@@ -28,6 +28,7 @@ NEXT_TESTS = (
     'copy_orchestrator::tests::hundreds_of_small_files_and_large_binary_are_verified',
 )
 BENCHMARK_TESTS = ('copy_orchestrator::tests::bounded_sequential_benchmark_evidence',)
+METADATA_TESTS = ('copy_orchestrator::tests::bounded_metadata_observation',)
 PRIOR_DIGEST = '913dccfae890d1a979c79725a7902d39000deb7700c41c9dd3e1bac997febac8'
 PRIOR_REVISION = '893f4b69c297709fd1f34fd9eb0c837399392d6f'
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -73,12 +74,12 @@ class TestFailure(RuntimeError):
 
 
 def run_test(binary, parent, name):
-    if name not in TESTS + NEXT_TESTS + BENCHMARK_TESTS:
+    if name not in TESTS + NEXT_TESTS + BENCHMARK_TESTS + METADATA_TESTS:
         raise ValueError('test not approved by this bridge')
     env = os.environ.copy()
     env['TMPDIR'] = parent
     args = [binary, name, '--exact', '--test-threads=1']
-    if name in BENCHMARK_TESTS:
+    if name in BENCHMARK_TESTS + METADATA_TESTS:
         args.extend(['--ignored', '--nocapture'])
     result = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     if result.returncode or b'test result: ok. 1 passed; 0 failed' not in result.stdout:
@@ -149,6 +150,24 @@ def validate_benchmark_prior(records, mount_identity):
     return [first, parent]
 
 
+def validate_metadata_prior(records, mount_identity, benchmark_digest, benchmark_revision):
+    if not re.fullmatch(r'[0-9a-f]{64}', benchmark_digest or '') or not re.fullmatch(r'[0-9a-f]{40}', benchmark_revision or ''):
+        raise ValueError('prior benchmark pins required')
+    boundary = 7 + 2 * len(TESTS) + 2 + 2 * len(NEXT_TESTS)
+    parents = validate_benchmark_prior(records[:boundary], mount_identity)
+    if len(records) != boundary + 5:
+        raise ValueError('benchmark batch incomplete or unexpected')
+    start, parent, test_start, pending, passed = records[boundary:]
+    if start.get('state') != 'fixture_setup_started' or start.get('batch') != 'benchmark' or start.get('binary_sha256') != benchmark_digest or start.get('source_revision') != benchmark_revision or start.get('mount') != mount_identity:
+        raise ValueError('benchmark pins or mount differ')
+    if parent.get('state') != 'fixture_parent_created' or not re.fullmatch(r'portstride-test-parent-[0-9a-f]{32}', parent.get('name', '')) or not isinstance(parent.get('identity'), list) or len(parent['identity']) != 2 or any(parent['name'] == prior['name'] or parent['identity'] == prior['identity'] for prior in parents):
+        raise ValueError('benchmark fixture parent not identified')
+    test = BENCHMARK_TESTS[0]
+    if test_start.get('state') != 'test_started' or test_start.get('test') != test or pending.get('state') != 'test_finished_pending_verification' or pending.get('test') != test or pending.get('exit_code') != 0 or not isinstance(pending.get('stdout'), str) or not isinstance(pending.get('stderr'), str) or passed.get('state') != 'test_passed' or passed.get('test') != test:
+        raise ValueError('benchmark test incomplete or unexpected')
+    return parents + [parent]
+
+
 def check_benchmark_space(host_fd, mount_fd):
     # These reserves cover the planned logical payload, not filesystem overhead.
     host, mount = os.fstatvfs(host_fd), os.fstatvfs(mount_fd)
@@ -162,12 +181,12 @@ def finish_benchmark(test, result, record, postcheck):
     record({'state':'test_passed', 'test':test})
 
 
-def run(root, binary, approved, reviewed_digest=None, reviewed_revision=None, batch='first'):
+def run(root, binary, approved, reviewed_digest=None, reviewed_revision=None, batch='first', benchmark_digest=None, benchmark_revision=None):
     if not approved:
         raise PermissionError('separate fixture-write approval required')
-    if batch not in ('first', 'next', 'benchmark'):
+    if batch not in ('first', 'next', 'benchmark', 'metadata'):
         raise ValueError('unknown batch')
-    tests = {'first': TESTS, 'next': NEXT_TESTS, 'benchmark': BENCHMARK_TESTS}[batch]
+    tests = {'first': TESTS, 'next': NEXT_TESTS, 'benchmark': BENCHMARK_TESTS, 'metadata': METADATA_TESTS}[batch]
     parent, name = os.path.split(root)
     if os.path.dirname(parent) != '/private/tmp' or not os.path.basename(parent).startswith('portstride-m13-parent-') or not name.startswith('portstride-m13-'):
         raise ValueError('unexpected run location')
@@ -207,8 +226,10 @@ def run(root, binary, approved, reviewed_digest=None, reviewed_revision=None, ba
                     prior_parents = []
                 elif batch == 'next':
                     prior_parents = [validate_prior_batch(records, reviewed_digest, reviewed_revision, mount_identity)]
-                else:
+                elif batch == 'benchmark':
                     prior_parents = validate_benchmark_prior(records, mount_identity)
+                else:
+                    prior_parents = validate_metadata_prior(records, mount_identity, benchmark_digest, benchmark_revision)
                 def check():
                     named_parent = os.stat(parent, follow_symlinks=False)
                     if [named_parent.st_dev, named_parent.st_ino] != records[0]['parent'] or ident(parent_fd) != records[0]['parent']:
@@ -236,7 +257,7 @@ def run(root, binary, approved, reviewed_digest=None, reviewed_revision=None, ba
                         bound(mount_fd, prior_parent['name'], previous_fd, prior_parent['identity'])
                     finally:
                         os.close(previous_fd)
-                if batch == 'benchmark':
+                if batch in ('benchmark', 'metadata'):
                     check_benchmark_space(parent_fd, mount_fd)
                 record({'state':'fixture_setup_started', 'batch':batch, 'mount':mount_identity, 'binary_sha256':reviewed_digest, 'source_revision':reviewed_revision})
                 fixture_name = 'portstride-test-parent-' + secrets.token_hex(16)
@@ -255,7 +276,7 @@ def run(root, binary, approved, reviewed_digest=None, reviewed_revision=None, ba
                             result = error.result
                             record({'state':'test_failed', 'test':test, 'exit_code':result.returncode, 'stdout':result.stdout.decode('utf-8', 'replace'), 'stderr':result.stderr.decode('utf-8', 'replace')})
                             raise
-                        if batch == 'benchmark':
+                        if batch in ('benchmark', 'metadata'):
                             def postcheck():
                                 check()
                                 bound(mount_fd, fixture_name, fixture_fd, fixture_identity)
@@ -282,12 +303,15 @@ def main():
     approvals.add_argument('--execute-approved-fixture-writes', action='store_true')
     approvals.add_argument('--execute-approved-next-fixture-writes', action='store_true')
     approvals.add_argument('--execute-approved-benchmark-fixture-writes', action='store_true')
+    approvals.add_argument('--execute-approved-metadata-fixture-writes', action='store_true')
     parser.add_argument('--reviewed-sha256', required=True)
     parser.add_argument('--reviewed-revision', required=True)
-    parser.add_argument('--batch', choices=('first', 'next', 'benchmark'), required=True)
+    parser.add_argument('--batch', choices=('first', 'next', 'benchmark', 'metadata'), required=True)
+    parser.add_argument('--prior-benchmark-sha256')
+    parser.add_argument('--prior-benchmark-revision')
     args = parser.parse_args()
-    approved = {'first': args.execute_approved_fixture_writes, 'next': args.execute_approved_next_fixture_writes, 'benchmark': args.execute_approved_benchmark_fixture_writes}[args.batch]
-    run(args.run_directory, args.test_binary, approved, args.reviewed_sha256, args.reviewed_revision, args.batch)
+    approved = {'first': args.execute_approved_fixture_writes, 'next': args.execute_approved_next_fixture_writes, 'benchmark': args.execute_approved_benchmark_fixture_writes, 'metadata': args.execute_approved_metadata_fixture_writes}[args.batch]
+    run(args.run_directory, args.test_binary, approved, args.reviewed_sha256, args.reviewed_revision, args.batch, args.prior_benchmark_sha256, args.prior_benchmark_revision)
 
 
 if __name__ == '__main__':
