@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import unicodedata
 
 TRUST_REASONS = ('must belong to you', 'other users can replace')
 
@@ -21,7 +22,10 @@ def put(path, data):
 
 
 def tree(folder, sidecars=False):
-    """Relative path to digest, or None for folders. macOS adds `._` files itself."""
+    """Relative path to digest, or None for folders. macOS adds `._` files itself.
+
+    Paths are compared in composed form, because exFAT lists them decomposed.
+    """
     found = {}
     def fail(error):
         raise error
@@ -30,11 +34,13 @@ def tree(folder, sidecars=False):
             path = os.path.join(parent, name)
             if name.startswith('._') and not sidecars:
                 continue
+            key = unicodedata.normalize('NFC', os.path.relpath(path, folder))
+            expect(key not in found, 'two entries have equivalent names')
             if name in folders:
-                found[os.path.relpath(path, folder)] = None
+                found[key] = None
             else:
                 with open(path, 'rb') as f:
-                    found[os.path.relpath(path, folder)] = hashlib.sha256(f.read()).hexdigest()
+                    found[key] = hashlib.sha256(f.read()).hexdigest()
     return found
 
 

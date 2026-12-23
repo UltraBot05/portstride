@@ -25,6 +25,17 @@ class CommandCheckTests(unittest.TestCase):
         self.assertEqual(check.check(BINARY, self.mount, portable=False)['result'], 'top folder refused')
         self.assertEqual(os.listdir(self.mount), [])
 
+    def test_equivalent_accents_match_but_other_differences_do_not(self):
+        # exFAT lists names in decomposed form, whatever form they were created in.
+        trees = []
+        for folder, name, data in (('a', 'R\u00e9sum\u00e9', b'x'), ('b', 'Re\u0301sume\u0301', b'x'),
+                                   ('c', 'Resume', b'x'), ('d', 'R\u00e9sum\u00e9', b'y')):
+            check.put(f'{self.mount}/{folder}/{name}', data)
+            trees.append(check.tree(f'{self.mount}/{folder}'))
+        self.assertEqual(trees[0], trees[1])
+        self.assertNotEqual(trees[0], trees[2])
+        self.assertNotEqual(trees[0], trees[3])
+
     def test_wrong_result_raises(self):
         with self.assertRaises((ValueError, FileNotFoundError)):
             check.check('/usr/bin/true', self.mount, portable=False)
