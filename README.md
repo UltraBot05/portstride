@@ -15,7 +15,7 @@ Portstride is a file-transfer app in development for macOS, with Windows planned
 | M4 to M6 Native macOS app | Not started |
 | M7 to M8 Native Windows app | Not started |
 
-In M1, single-file and multi-file sequential copying work in tests. Each copy goes to a temporary file, is read back and checked with SHA-256, and is then renamed into place without replacing an existing file. Only file contents are copied; permissions, dates, extended attributes and ACLs are not preserved yet.
+In M1, single-file and multi-file sequential copying work in tests. Each copy goes to a temporary file, is read back and checked with SHA-256, and is then renamed into place without replacing an existing file. Volumes such as exFAT need a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit). Only file contents are copied; permissions, dates, extended attributes and ACLs are not preserved yet.
 
 Real-volume results, using disposable disk images:
 
@@ -23,7 +23,7 @@ Real-volume results, using disposable disk images:
 | --- | --- |
 | APFS, case-insensitive | Passed |
 | APFS, case-sensitive | Passed |
-| exFAT | Not supported yet; a probe found [behavior the copy engine cannot handle](docs/m1-3-validation-plan.md#exfat-probe-results) |
+| exFAT | Not tested; [support has been added](docs/m1-3-validation-plan.md#exfat-probe-results) but has only run in simulation |
 | FAT32 | Not tested |
 
 No physical or removable drives have been tested.

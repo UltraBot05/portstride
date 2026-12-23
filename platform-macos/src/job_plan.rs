@@ -53,6 +53,8 @@ pub(super) enum UnsupportedKind {
     HardLink,
     Special,
     SelectedDirectory,
+    /// A `._` file, which may hold another file's metadata. Reported, never copied.
+    AppleDouble,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ItemKind {
@@ -240,14 +242,22 @@ pub(super) fn recheck_absent(destination: &OwnedFd, name: &OsStr) -> Result<(), 
 fn add_item(
     parent: &OwnedFd,
     path: Vec<OsString>,
+    allow_sidecar: bool,
     mappings: &mut Mappings,
     items: &mut Vec<PlannedItem>,
 ) -> Result<(), PlanError> {
     if items.len() >= MAX_ITEMS || path.len() > MAX_DEPTH {
         return Err(PlanError::LimitExceeded);
     }
-    mappings.insert(&path)?;
     let name = path.last().ok_or(PlanError::UnsupportedName)?;
+    let main_name = name.as_bytes().strip_prefix(b"._");
+    let sidecar = allow_sidecar && main_name.is_some();
+    if let (true, Some(main_name)) = (sidecar, main_name) {
+        // It is never written, so only the rest of its name needs checking.
+        Mappings::default().insert(&[OsStr::from_bytes(main_name).to_os_string()])?;
+    } else {
+        mappings.insert(&path)?;
+    }
     let stat = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
         PlanError::EntryIo {
             path: path.clone(),
@@ -255,7 +265,13 @@ fn add_item(
             error: error.into(),
         }
     })?;
-    let kind = source_kind(&stat);
+    let mut kind = source_kind(&stat);
+    if sidecar {
+        if kind != ItemKind::File {
+            return Err(PlanError::UnsupportedName);
+        }
+        kind = ItemKind::Unsupported(UnsupportedKind::AppleDouble);
+    }
     items.push(PlannedItem {
         source_path: path.clone(),
         path,
@@ -343,7 +359,13 @@ pub(super) fn plan_selected(
             current = open_child(&current, name, &stat)?;
         }
         let name = path.last().ok_or(PlanError::UnsupportedName)?.clone();
-        add_item(&current, vec![name.clone()], &mut mappings, &mut items)?;
+        add_item(
+            &current,
+            vec![name.clone()],
+            false,
+            &mut mappings,
+            &mut items,
+        )?;
         if let Some(item) = items.last_mut() {
             item.source_path = path;
             if item.kind == ItemKind::Directory {
@@ -412,9 +434,11 @@ pub(super) fn plan_tree(
         for name in names {
             let mut path = prefix.clone();
             path.push(name.clone());
-            add_item(&dir, path.clone(), &mut mappings, &mut items)?;
+            add_item(&dir, path.clone(), true, &mut mappings, &mut items)?;
             let item = items.last().ok_or(PlanError::LimitExceeded)?;
-            if prefix.is_empty() {
+            // A sidecar is never written, so it cannot conflict.
+            let sidecar = item.kind == ItemKind::Unsupported(UnsupportedKind::AppleDouble);
+            if prefix.is_empty() && !sidecar {
                 check_absent(&destination_names, &name)?;
             }
             if item.kind == ItemKind::Directory {

@@ -82,15 +82,17 @@ def audit_copies(parents):
         else:
             continue
         for source, destination in pairs:
+            # macOS creates these on FAT-family volumes; the copier never writes them.
+            if os.path.basename(destination).startswith('._'):
+                sidecars += 1
+                continue
             # Missing sources raise here: every output must still have its source.
             digests = file_digest(source), file_digest(destination)
             if digests[0] != digests[1]:
                 different.append(digests)
-            elif os.path.basename(destination).startswith('._'):
-                sidecars += 1  # AppleDouble files macOS creates on FAT-family volumes
             else:
                 matched += 1
-    return {'matched': matched, 'appledouble_matched': sidecars, 'expected_conflicts': len(different),
+    return {'matched': matched, 'appledouble_ignored': sidecars, 'expected_conflicts': len(different),
             'passed': matched == EXPECTED_MATCHED and sorted(different) == sorted(EXPECTED_CONFLICTS)}
 
 

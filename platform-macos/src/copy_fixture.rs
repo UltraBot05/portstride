@@ -1,8 +1,8 @@
 //! Private, disposable-only execution experiment. This is not a public copy API.
 use crate::copy_transaction::{
-    Authorization, AuthorizationRequest, BUFFER, CommitState, Completed, CopyFailure, Durability,
-    FailureKind, MetadataPolicy, MetadataProfile, Request, StageDisposition, check_limits,
-    read_chunk, write_chunk,
+    Authorization, AuthorizationRequest, BUFFER, CommitMethod, CommitState, Completed, CopyFailure,
+    Durability, FailureKind, MetadataPolicy, MetadataProfile, Request, ReservationDisposition,
+    StageDisposition, check_limits, read_chunk, write_chunk,
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use sha2::{Digest, Sha256};
@@ -86,6 +86,8 @@ impl Fixture {
             Mode::from_bits_truncate(0o600),
         )?);
         source.write_all(bytes)?;
+        // Settle identity and times before authorization; exFAT may change them on flush.
+        source.sync_all()?;
         let source_identity = source.metadata()?;
         serde_json::to_writer(
             &mut manifest,
@@ -1338,4 +1340,223 @@ fn committed_copy_has_recorded_identity_and_can_be_cleaned() {
     let root = fixture.root.clone();
     fixture.cleanup().unwrap();
     assert!(!root.exists());
+}
+
+// Runs the real transaction on the host volume, but as if the exclusive rename
+// had returned ENOTSUP, which is what an exFAT volume returned to the probe.
+fn copy_without_exclusive_rename(
+    fixture: &Fixture,
+    hook: &mut impl FnMut(&str) -> io::Result<()>,
+) -> Result<Completed, CopyFailure> {
+    copy_with_hook(
+        fixture,
+        MetadataPolicy::BytesOnlyAcknowledged,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |phase, _| {
+            if phase == "simulate_no_exclusive_rename" {
+                return Err(io::Error::other("simulated"));
+            }
+            hook(phase)
+        },
+    )
+}
+fn at(
+    wanted: &'static str,
+    mut action: impl FnMut() -> io::Result<()>,
+) -> impl FnMut(&str) -> io::Result<()> {
+    move |phase| if phase == wanted { action() } else { Ok(()) }
+}
+
+#[test]
+fn volumes_with_exclusive_rename_keep_using_it() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let done = copy(&fixture, MetadataPolicy::BytesOnlyAcknowledged).unwrap();
+    assert_eq!(done.commit, CommitMethod::ExclusiveRename);
+}
+
+#[test]
+fn reserved_commit_copies_bytes_and_leaves_no_stage() {
+    for bytes in [Vec::new(), b"source".to_vec(), vec![0x5a; BUFFER + 17]] {
+        let fixture = Fixture::new(&bytes).unwrap();
+        let done = copy_without_exclusive_rename(&fixture, &mut |_| Ok(())).unwrap();
+        assert_eq!(done.commit, CommitMethod::ReservedReplace);
+        assert_eq!(done.progress.verified, bytes.len() as u64);
+        assert_eq!(
+            std::fs::read(fixture.root.join("destination")).unwrap(),
+            bytes
+        );
+        assert_eq!(std::fs::read(fixture.root.join("source")).unwrap(), bytes);
+        fixture.cleanup().unwrap();
+    }
+}
+
+#[test]
+fn reserved_commit_never_replaces_a_target_that_appeared() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let target = fixture.root.join("destination");
+    let failure = copy_without_exclusive_rename(
+        &fixture,
+        &mut at("commit_call", || std::fs::write(&target, b"sentinel")),
+    )
+    .unwrap_err();
+    assert_eq!(failure.cause.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(failure.commit, CommitState::NotCommitted);
+    assert_eq!(failure.reservation, ReservationDisposition::NotCreated);
+    assert_eq!(failure.staging, StageDisposition::Removed);
+    assert_eq!(std::fs::read(&target).unwrap(), b"sentinel");
+}
+
+#[test]
+fn reserved_commit_refuses_an_existing_sidecar_for_the_final_name() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let sidecar = fixture.root.join("._destination");
+    std::fs::write(&sidecar, b"sentinel").unwrap();
+    let failure = copy_without_exclusive_rename(&fixture, &mut |_| Ok(())).unwrap_err();
+    assert_eq!(failure.cause.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(failure.reservation, ReservationDisposition::NotCreated);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"sentinel");
+    assert!(!fixture.root.join("destination").exists());
+}
+
+#[test]
+fn reservation_replaced_by_another_file_is_left_alone() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let target = fixture.root.join("destination");
+    let failure = copy_without_exclusive_rename(
+        &fixture,
+        &mut at("reserved", || {
+            std::fs::remove_file(&target)?;
+            std::fs::write(&target, b"sentinel")
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(failure.commit, CommitState::NotCommitted);
+    assert_eq!(failure.reservation, ReservationDisposition::LeftInPlace);
+    assert_eq!(failure.staging, StageDisposition::Removed);
+    assert_eq!(std::fs::read(&target).unwrap(), b"sentinel");
+}
+
+#[test]
+fn reservation_written_by_another_program_is_left_alone() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let target = fixture.root.join("destination");
+    let failure = copy_without_exclusive_rename(
+        &fixture,
+        &mut at("reserved", || std::fs::write(&target, b"sentinel")),
+    )
+    .unwrap_err();
+    assert_eq!(failure.commit, CommitState::NotCommitted);
+    assert_eq!(failure.reservation, ReservationDisposition::LeftInPlace);
+    assert_eq!(std::fs::read(&target).unwrap(), b"sentinel");
+}
+
+#[test]
+fn failure_after_reservation_removes_the_empty_placeholder() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let failure = copy_without_exclusive_rename(
+        &fixture,
+        &mut at("reserved", || Err(io::Error::other("injected"))),
+    )
+    .unwrap_err();
+    assert_eq!(failure.commit, CommitState::NotCommitted);
+    assert_eq!(failure.reservation, ReservationDisposition::Removed);
+    assert_eq!(failure.staging, StageDisposition::Removed);
+    assert!(!fixture.root.join("destination").exists());
+    assert!(!fixture.root.join(&fixture.stage).exists());
+    assert_eq!(
+        std::fs::read(fixture.root.join("source")).unwrap(),
+        b"source"
+    );
+}
+
+#[test]
+fn cleanup_failure_after_reservation_reports_the_placeholder() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let failure = copy_without_exclusive_rename(&fixture, &mut |phase| match phase {
+        "reserved" | "before_cleanup" => Err(io::Error::other("injected")),
+        _ => Ok(()),
+    })
+    .unwrap_err();
+    assert_eq!(failure.reservation, ReservationDisposition::LeftInPlace);
+    assert_eq!(failure.staging, StageDisposition::CleanupFailed);
+    assert!(failure.cleanup_error.is_some());
+}
+
+#[test]
+fn stage_swapped_after_reservation_is_not_committed() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let stage = fixture.root.join(&fixture.stage);
+    let failure = copy_without_exclusive_rename(
+        &fixture,
+        &mut at("reserved", || {
+            std::fs::rename(&stage, fixture.root.join("moved"))?;
+            std::fs::write(&stage, b"foreign")
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(failure.commit, CommitState::NotCommitted);
+    assert_eq!(failure.reservation, ReservationDisposition::Removed);
+    assert_eq!(failure.staging, StageDisposition::LeftUnidentified);
+    assert_eq!(std::fs::read(&stage).unwrap(), b"foreign");
+    assert!(!fixture.root.join("destination").exists());
+}
+
+#[test]
+fn ambiguous_reserved_rename_removes_nothing() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let failure = copy_without_exclusive_rename(
+        &fixture,
+        &mut at("simulate_unknown_before_replace", || {
+            Err(io::Error::other("simulated"))
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(failure.commit, CommitState::Unknown);
+    assert_eq!(failure.reservation, ReservationDisposition::Unknown);
+    assert_eq!(failure.staging, StageDisposition::UnknownAfterCommit);
+    assert_eq!(
+        std::fs::read(fixture.root.join(&fixture.stage)).unwrap(),
+        b"source"
+    );
+    assert_eq!(
+        std::fs::read(fixture.root.join("destination")).unwrap(),
+        b""
+    );
+}
+
+#[test]
+fn unconfirmed_result_after_reserved_rename_is_not_reported_complete() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let target = fixture.root.join("destination");
+    let failure = copy_without_exclusive_rename(
+        &fixture,
+        &mut at("replaced", || {
+            std::fs::remove_file(&target)?;
+            std::fs::write(&target, b"foreign")
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(failure.commit, CommitState::Unknown);
+    assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+}
+
+#[test]
+fn vanished_reservation_is_reported_as_unknown_with_every_cleanup_error() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let failure = copy_without_exclusive_rename(
+        &fixture,
+        &mut at("reserved", || {
+            std::fs::remove_file(fixture.root.join("destination"))?;
+            std::fs::remove_file(fixture.root.join(&fixture.stage))
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(failure.commit, CommitState::NotCommitted);
+    assert_eq!(failure.reservation, ReservationDisposition::Unknown);
+    assert_eq!(failure.staging, StageDisposition::LeftUnidentified);
+    let errors = failure.cleanup_error.unwrap().to_string();
+    assert!(
+        errors.contains("staging:") && errors.contains("reservation:"),
+        "{errors}"
+    );
 }

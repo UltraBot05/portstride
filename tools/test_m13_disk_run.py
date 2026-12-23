@@ -246,6 +246,20 @@ class DiskRunTests(unittest.TestCase):
         self.assertEqual(mac.count('detach'), 0)
         self.assertTrue(os.path.exists(mac.image))
 
+    def test_audit_ignores_system_sidecars_but_not_missing_sources(self):
+        with tempfile.TemporaryDirectory() as parent:
+            for name, data in (('source/a', b'x'), ('destination/a', b'x'), ('source/._a', b'one'),
+                               ('destination/._a', b'two'), ('destination/._b', b'no source')):
+                os.makedirs(os.path.dirname(parent + '/' + name), exist_ok=True)
+                with open(parent + '/' + name, 'xb') as f:
+                    f.write(data)
+            audit = disk.audit_copies([parent])
+            self.assertEqual((audit['matched'], audit['appledouble_ignored'], audit['expected_conflicts']), (1, 2, 0))
+            with open(parent + '/destination/unexplained', 'xb'):
+                pass
+            with self.assertRaises(FileNotFoundError):
+                disk.audit_copies([parent])
+
     def test_corrupt_copy_blocks_detach_and_removal(self):
         mac = FakeMac('case-sensitive-apfs')
         mac.corrupt = True

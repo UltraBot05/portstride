@@ -251,6 +251,8 @@ The metadata observation matched the first image: file bytes were copied, while 
 
 The probe writes a few small files in one new folder on the image and records: file and folder permissions, whether a file's identity changes on first write or on rename, whether exclusive rename works and refuses to overwrite, and whether macOS adds `._` files for plain files or after setting an extended attribute. Unsupported behavior is a recorded result, so the run still detaches and removes the image. An unexpected error stops it as before.
 
+It also performs the copier's [reserved commit](m1-executor-contract.md#reserved-commit) with both files still open, for a file with data and an empty one, and records whether `chmod` works and whether a file's identity or times change when it is flushed. These checks were added after the first exFAT run below, so that run does not cover them.
+
 The probe uses its own system calls, not the copy engine, so a compatible result does not prove that copies work. Its first real run is recorded below.
 
 Normal detach now accepts the mount identity recorded at attachment when no copy batch ran, and requires every recorded identity to agree. A missing or different identity still blocks detach.
@@ -270,4 +272,12 @@ On 2026-12-23, under its own owner approval, the probe completed once on a dispo
 
 The effects are read from the source, not observed: no copy test ran on exFAT. They mean copying a nonempty file to such a volume would fail without replacing anything. FAT32 has not been probed.
 
-**Open decision:** exFAT needs a commit method that does not depend on exclusive rename. Until the owner chooses one, the engine must keep failing rather than fall back to a rename that could replace a file.
+**Decision:** the owner chose to support exFAT with a [reserved commit](m1-executor-contract.md#reserved-commit). The engine changes made for this are:
+
+- An `ENOTSUP` from exclusive rename selects the reserved commit.
+- Staging checks compare the open file and its name at the same moment, so an inode number that changes on first write is accepted.
+- When copying a folder, a regular `._` file is reported as not copied and the remaining files continue. The job is then not a full success. Previously the whole folder was refused. Selecting a `._` file directly is still refused.
+
+An independent review found no overwrite or false success beyond the documented limits. It found that the benchmark and metadata tests would have failed on exFAT because they treated `._` files as errors; both now accept only that omission.
+
+These are tested only on the host's APFS storage, by simulating the unsupported rename. The changed inode number cannot be simulated there. No copy has run on exFAT.

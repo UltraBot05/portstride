@@ -442,7 +442,7 @@ impl FixtureJob {
                     &mut |phase, stage_file| {
                         let observation: io::Result<()> = (|| {
                             hook(index, phase)?;
-                            if phase == "stage_created" || phase == "committed" {
+                            if matches!(phase, "stage_created" | "reserved" | "committed") {
                                 let identity = fs::fstat(stage_file)?;
                                 let mut ledger_path = parents.to_vec();
                                 ledger_path.push(if phase == "stage_created" {
@@ -576,6 +576,21 @@ mod tests {
         let mut file = File::from(file);
         record_fixture_entry(root, path, "file", &fs::fstat(&file).unwrap());
         file.write_all(bytes.as_ref()).unwrap();
+        // Settle identity and times before planning; exFAT may change them on flush.
+        file.sync_all().unwrap();
+    }
+    // Volumes without native extended attributes add `._` files beside the sources.
+    fn assert_only_sidecars_omitted(result: &JobResult) {
+        assert!(matches!(result.state, JobState::Ready), "{result:?}");
+        assert!(
+            result.outcomes.iter().all(|item| matches!(
+                item.outcome,
+                Outcome::Committed(_, true, _)
+                    | Outcome::DirectoryCreated
+                    | Outcome::Unsupported(crate::job_plan::UnsupportedKind::AppleDouble)
+            )),
+            "{result:?}"
+        );
     }
     fn mutate_fixture_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let parent = open_dir(
@@ -810,7 +825,7 @@ mod tests {
         let before = std::fs::read(&source_file).unwrap();
         let plan = crate::job_plan::plan_tree(&source, &destination, CONVENTIONAL).unwrap();
         let result = run_fixture_job(&root, source, destination, plan, &AtomicBool::new(false));
-        assert!(result.success(), "metadata fixture copy failed: {result:?}");
+        assert_only_sidecars_omitted(&result);
         assert!(result.outcomes.iter().any(|item| matches!(&item.outcome, Outcome::Committed(done, true, _) if matches!(done.metadata, crate::copy_transaction::MetadataProfile::BytesOnly))));
         assert_eq!(
             std::fs::read(&source_file).unwrap(),
@@ -844,13 +859,16 @@ mod tests {
     #[test]
     #[ignore = "requires separate review and fixture-write authorization"]
     fn bounded_sequential_benchmark_evidence() {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
         use std::time::Instant;
 
         fn tree(root: &Path, relative: &Path, entries: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(root.join(relative)).unwrap() {
                 let entry = entry.unwrap();
                 let path = relative.join(entry.file_name());
+                if entry.file_name().as_bytes().starts_with(b"._") {
+                    continue; // macOS adds these on volumes without native attributes.
+                }
                 let kind = entry.file_type().unwrap();
                 assert!(
                     kind.is_dir() || kind.is_file(),
@@ -924,7 +942,7 @@ mod tests {
                 let result =
                     run_fixture_job(&root, source, destination, plan, &AtomicBool::new(false));
                 let elapsed = start.elapsed();
-                assert!(result.success(), "{workload} run {run}: {result:?}");
+                assert_only_sidecars_omitted(&result);
                 let summary = result.summary();
                 assert_eq!(summary.committed, files.len());
                 assert_eq!(summary.written, total as u128);
@@ -993,7 +1011,7 @@ mod tests {
         create_fixture_file(&root, &root.join("source/nested/file"), &bytes);
         let plan = crate::job_plan::plan_tree(&source, &destination, CONVENTIONAL).unwrap();
         let result = run_fixture_job(&root, source, destination, plan, &AtomicBool::new(false));
-        assert!(result.success(), "{result:?}");
+        assert_only_sidecars_omitted(&result);
         assert!(root.join("destination/nested/empty").is_dir());
         assert_eq!(
             std::fs::read(root.join("destination/nested/file")).unwrap(),
@@ -1215,6 +1233,53 @@ mod tests {
             std::fs::read(root.join("destination/large")).unwrap(),
             large
         );
+    }
+    #[test]
+    fn tree_sidecars_are_reported_and_other_files_are_copied() {
+        let (root, source, destination) = setup();
+        create_fixture_file(&root, &root.join("source/file"), b"data");
+        create_fixture_file(&root, &root.join("source/._file"), b"sidecar");
+        let plan = crate::job_plan::plan_tree(&source, &destination, CONVENTIONAL).unwrap();
+        let result = run_fixture_job(&root, source, destination, plan, &AtomicBool::new(false));
+        assert_eq!(result.committed(), 1, "{result:?}");
+        assert_eq!(result.summary().unsupported, 1);
+        assert!(result.outcomes.iter().any(|item| matches!(
+            item.outcome,
+            Outcome::Unsupported(crate::job_plan::UnsupportedKind::AppleDouble)
+        )));
+        assert!(!result.success(), "an uncopied file is not full success");
+        assert_eq!(
+            std::fs::read(root.join("destination/file")).unwrap(),
+            b"data"
+        );
+        assert_eq!(
+            std::fs::read(root.join("source/._file")).unwrap(),
+            b"sidecar"
+        );
+    }
+    #[test]
+    fn uncopied_sidecar_does_not_conflict_with_the_destination() {
+        let (root, source, destination) = setup();
+        create_fixture_file(&root, &root.join("source/file"), b"data");
+        create_fixture_file(&root, &root.join("source/._file"), b"sidecar");
+        create_fixture_file(&root, &root.join("source/other"), b"other");
+        create_fixture_file(&root, &root.join("source/._other"), b"sidecar");
+        create_fixture_file(&root, &root.join("destination/._other"), b"keep");
+        let plan = crate::job_plan::plan_tree(&source, &destination, CONVENTIONAL).unwrap();
+        let result = run_fixture_job(&root, source, destination, plan, &AtomicBool::new(false));
+        assert_eq!(result.committed(), 2, "{result:?}");
+        assert_eq!(
+            std::fs::read(root.join("destination/._other")).unwrap(),
+            b"keep"
+        );
+    }
+    #[test]
+    fn sidecar_names_are_accepted_only_for_regular_files_in_a_tree() {
+        let (root, source, destination) = setup();
+        create_fixture_file(&root, &root.join("source/._file"), b"sidecar");
+        assert!(plan_files(&source, &destination, &["._file".into()], CONVENTIONAL).is_err());
+        create_fixture_dir(&root, &root.join("source/._directory"));
+        assert!(crate::job_plan::plan_tree(&source, &destination, CONVENTIONAL).is_err());
     }
     #[test]
     fn symlink_is_reported_without_following_it() {

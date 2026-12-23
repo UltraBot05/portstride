@@ -156,6 +156,18 @@ pub(super) struct Completed {
     pub(super) digest: [u8; 32],
     pub(super) metadata: MetadataProfile,
     pub(super) durability: Durability,
+    pub(super) commit: CommitMethod,
+}
+/// How the verified stage received its final name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommitMethod {
+    /// The filesystem refused atomically to replace any existing entry.
+    ExclusiveRename,
+    /// The volume lacks exclusive rename. The final name was first reserved with
+    /// an exclusively created empty file, which the rename then replaced. A
+    /// program swapping that file between the last check and the rename could
+    /// lose its data, and a crash there leaves an empty file at the final name.
+    ReservedReplace,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum MetadataProfile {
@@ -173,6 +185,16 @@ pub(super) enum StageDisposition {
     LeftUnidentified,
     CleanupFailed,
     UnknownAfterCommit,
+}
+/// The empty file that reserves a final name. It must never be mistaken for a copy.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReservationDisposition {
+    NotCreated,
+    Removed,
+    /// Not removed: the entry is no longer our empty file, or removal failed.
+    LeftInPlace,
+    /// It could not be established whether our empty file remains.
+    Unknown,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CommitState {
@@ -213,6 +235,7 @@ pub(super) struct CopyFailure {
     pub(super) kind: FailureKind,
     pub(super) cause: io::Error,
     pub(super) staging: StageDisposition,
+    pub(super) reservation: ReservationDisposition,
     pub(super) commit: CommitState,
 }
 impl From<io::Error> for CopyFailure {
@@ -223,6 +246,7 @@ impl From<io::Error> for CopyFailure {
             kind: failure_kind(&cause),
             cause,
             staging: StageDisposition::NotCreated,
+            reservation: ReservationDisposition::NotCreated,
             commit: CommitState::NotCommitted,
         }
     }
@@ -308,6 +332,101 @@ fn check_fixture(fixture: &Authorization<'_>) -> io::Result<()> {
     Ok(())
 }
 
+enum Reservation {
+    None,
+    Held(File),
+    /// Creation failed in a way that does not prove the file is absent.
+    Unknown,
+}
+
+/// Whether `name` currently refers to the open file `held`.
+///
+/// Both identities are read now rather than remembered: exFAT changes a file's
+/// inode number when its first data is written, for the descriptor and name alike.
+fn names_held(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr, held: &File) -> io::Result<bool> {
+    let held = fs::fstat(held)?;
+    let named = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(named.st_dev == held.st_dev && named.st_ino == held.st_ino)
+}
+
+/// Whether `name` is still our reservation and nothing has been written to it.
+/// Empty exFAT files may share an inode number, so another empty file is not
+/// always distinguishable; a file holding data always is.
+fn names_empty_reservation(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    held: &File,
+) -> io::Result<bool> {
+    let named = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(
+        fs::FileType::from_raw_mode(named.st_mode) == fs::FileType::RegularFile
+            && named.st_size == 0
+            && names_held(dir, name, held)?,
+    )
+}
+
+/// Commit on a volume without exclusive rename. Exclusive creation of the final
+/// name decides conflicts; the rename may then replace only that empty file.
+fn commit_reserved(
+    request: &Request<'_>,
+    stage: &File,
+    hook: &mut impl FnMut(&str, &File) -> io::Result<()>,
+    reservation: &mut Reservation,
+    commit_unknown: &mut bool,
+) -> io::Result<()> {
+    let dir = request.authorization.dir;
+    // Where extended attributes live in `._` files, macOS moves or removes them
+    // together with their main file, so an existing one would be lost.
+    let mut sidecar = std::ffi::OsString::from("._");
+    sidecar.push(request.final_name);
+    match fs::statat(dir, &sidecar, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination metadata sidecar exists",
+            ));
+        }
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NAMETOOLONG) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let created = fs::openat(
+        dir,
+        request.final_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    );
+    *reservation = match created {
+        Ok(file) => Reservation::Held(File::from(file)),
+        Err(rustix::io::Errno::EXIST) => return Err(rustix::io::Errno::EXIST.into()),
+        Err(error) => {
+            *reservation = Reservation::Unknown;
+            return Err(error.into());
+        }
+    };
+    let Reservation::Held(placeholder) = &*reservation else {
+        return Err(io::Error::other("reservation missing"));
+    };
+    hook("reserved", placeholder)?;
+    if !names_held(dir, request.stage.as_ref(), stage)? {
+        return Err(io::Error::other("stage changed"));
+    }
+    if !names_empty_reservation(dir, request.final_name, placeholder)? {
+        return Err(io::Error::other("reserved destination changed"));
+    }
+    // From here an error does not prove which file the final name refers to.
+    *commit_unknown = true;
+    #[cfg(test)]
+    hook("simulate_unknown_before_replace", stage)?;
+    fs::renameat(dir, request.stage, dir, request.final_name)?;
+    #[cfg(test)]
+    hook("replaced", stage)?;
+    if !names_held(dir, request.final_name, stage)? {
+        return Err(io::Error::other("commit could not be confirmed"));
+    }
+    *commit_unknown = false;
+    Ok(())
+}
+
 pub(super) fn copy(
     request: Request<'_>,
     policy: MetadataPolicy,
@@ -389,15 +508,8 @@ pub(super) fn copy_with_hook(
         OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_bits_truncate(0o600),
     )?);
-    let stage_identity = stage.metadata().map_err(|cause| CopyFailure {
-        progress: Progress::default(),
-        cleanup_error: None,
-        kind: failure_kind(&cause),
-        cause,
-        staging: StageDisposition::LeftUnidentified,
-        commit: CommitState::NotCommitted,
-    })?;
     let mut commit_unknown = false;
+    let mut reservation = Reservation::None;
     let mut progress = Progress::default();
     let result: io::Result<Completed> = (|| {
         hook("stage_created", &stage)?;
@@ -469,14 +581,7 @@ pub(super) fn copy_with_hook(
         {
             return Err(io::Error::other("source changed"));
         }
-        let stage_entry = fs::statat(
-            request.authorization.dir,
-            request.stage,
-            AtFlags::SYMLINK_NOFOLLOW,
-        )?;
-        if stage_entry.st_dev as u64 != stage_identity.dev()
-            || stage_entry.st_ino != stage_identity.ino()
-        {
+        if !names_held(request.authorization.dir, request.stage.as_ref(), &stage)? {
             return Err(io::Error::other("stage changed"));
         }
         // A final spelling can alias the stage on case-folding filesystems.
@@ -501,17 +606,33 @@ pub(super) fn copy_with_hook(
             commit_unknown = true;
             return Err(error);
         }
-        if let Err(error) = fs::renameat_with(
-            request.authorization.dir,
-            request.stage,
-            request.authorization.dir,
-            request.final_name,
-            RenameFlags::NOREPLACE,
-        ) {
-            commit_unknown =
-                error != rustix::io::Errno::EXIST && error != rustix::io::Errno::NOTSUP;
-            return Err(error.into());
-        }
+        #[cfg(test)]
+        let exclusive_rename_available = hook("simulate_no_exclusive_rename", &stage).is_ok();
+        #[cfg(not(test))]
+        let exclusive_rename_available = true;
+        let renamed = if exclusive_rename_available {
+            fs::renameat_with(
+                request.authorization.dir,
+                request.stage,
+                request.authorization.dir,
+                request.final_name,
+                RenameFlags::NOREPLACE,
+            )
+        } else {
+            Err(rustix::io::Errno::NOTSUP)
+        };
+        let commit = match renamed {
+            Ok(()) => CommitMethod::ExclusiveRename,
+            // Only the volume's own refusal selects the weaker method, never its name.
+            Err(rustix::io::Errno::NOTSUP) => {
+                commit_reserved(request, &stage, hook, &mut reservation, &mut commit_unknown)?;
+                CommitMethod::ReservedReplace
+            }
+            Err(error) => {
+                commit_unknown = error != rustix::io::Errno::EXIST;
+                return Err(error.into());
+            }
+        };
         #[cfg(test)]
         if let Err(error) = hook("simulate_unknown_after_rename", &stage) {
             commit_unknown = true;
@@ -524,6 +645,7 @@ pub(super) fn copy_with_hook(
             digest,
             metadata: MetadataProfile::BytesOnly,
             durability: Durability::StagingSyncSucceededNoPowerLossGuarantee,
+            commit,
         })
     })();
     match result {
@@ -534,39 +656,53 @@ pub(super) fn copy_with_hook(
             kind: failure_kind(&cause),
             cause,
             staging: StageDisposition::UnknownAfterCommit,
+            reservation: match reservation {
+                Reservation::None => ReservationDisposition::NotCreated,
+                Reservation::Held(_) | Reservation::Unknown => ReservationDisposition::Unknown,
+            },
             commit: CommitState::Unknown,
         }),
         Err(cause) => {
-            let (staging, cleanup_error) = match hook("before_cleanup", &stage) {
-                Err(error) => (StageDisposition::CleanupFailed, Some(error)),
-                Ok(()) => match fs::statat(
-                    request.authorization.dir,
-                    request.stage,
-                    AtFlags::SYMLINK_NOFOLLOW,
-                ) {
-                    Ok(entry)
-                        if entry.st_dev as u64 == stage_identity.dev()
-                            && entry.st_ino == stage_identity.ino() =>
-                    {
-                        match fs::unlinkat(
-                            request.authorization.dir,
-                            request.stage,
-                            AtFlags::empty(),
-                        ) {
-                            Ok(()) => (StageDisposition::Removed, None),
-                            Err(error) => (StageDisposition::CleanupFailed, Some(error.into())),
-                        }
+            let dir = request.authorization.dir;
+            let cleanup = hook("before_cleanup", &stage);
+            let (reservation, reservation_error) = match (&reservation, &cleanup) {
+                (Reservation::None, _) => (ReservationDisposition::NotCreated, None),
+                (Reservation::Unknown, _) => (ReservationDisposition::Unknown, None),
+                (Reservation::Held(_), Err(_)) => (ReservationDisposition::LeftInPlace, None),
+                (Reservation::Held(file), Ok(())) => {
+                    match names_empty_reservation(dir, request.final_name, file) {
+                        Ok(true) => match fs::unlinkat(dir, request.final_name, AtFlags::empty()) {
+                            Ok(()) => (ReservationDisposition::Removed, None),
+                            Err(error) => (ReservationDisposition::LeftInPlace, Some(error.into())),
+                        },
+                        Ok(false) => (ReservationDisposition::LeftInPlace, None),
+                        Err(error) => (ReservationDisposition::Unknown, Some(error)),
                     }
-                    Ok(_) => (StageDisposition::LeftUnidentified, None),
-                    Err(error) => (StageDisposition::LeftUnidentified, Some(error.into())),
+                }
+            };
+            let (staging, stage_error) = match cleanup {
+                Err(error) => (StageDisposition::CleanupFailed, Some(error)),
+                Ok(()) => match names_held(dir, request.stage.as_ref(), &stage) {
+                    Ok(true) => match fs::unlinkat(dir, request.stage, AtFlags::empty()) {
+                        Ok(()) => (StageDisposition::Removed, None),
+                        Err(error) => (StageDisposition::CleanupFailed, Some(error.into())),
+                    },
+                    Ok(false) => (StageDisposition::LeftUnidentified, None),
+                    Err(error) => (StageDisposition::LeftUnidentified, Some(error)),
                 },
             };
             Err(CopyFailure {
                 progress,
-                cleanup_error,
+                cleanup_error: match (stage_error, reservation_error) {
+                    (Some(stage), Some(reservation)) => Some(io::Error::other(format!(
+                        "staging: {stage}; reservation: {reservation}"
+                    ))),
+                    (stage, reservation) => stage.or(reservation),
+                },
                 kind: failure_kind(&cause),
                 cause,
                 staging,
+                reservation,
                 commit: CommitState::NotCommitted,
             })
         }
