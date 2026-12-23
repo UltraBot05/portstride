@@ -221,10 +221,12 @@ fn interrupt_stops_safely() {
         assert!(child.try_wait().unwrap().is_none(), "copy ended early");
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Shells make background jobs ignore SIGINT, and the command respects that, so
+    // use SIGTERM, which shares its handler, to keep this test independent of them.
     let pid = child.id().to_string();
     assert!(
         Command::new("/bin/kill")
-            .args(["-INT", &pid])
+            .args(["-TERM", &pid])
             .status()
             .unwrap()
             .success()
