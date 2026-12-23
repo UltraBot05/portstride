@@ -170,7 +170,7 @@ class DiskRunTests(unittest.TestCase):
         self.digest = hashlib.sha256(b'binary').hexdigest()
         self.parents = []
 
-    def go(self, mac, approved=None, probe=False):
+    def go(self, mac, approved=None, probe=False, command=False):
         def mkdtemp(**kwargs):
             holder = tempfile.TemporaryDirectory(**kwargs)
             self.addCleanup(holder.cleanup)
@@ -185,7 +185,8 @@ class DiskRunTests(unittest.TestCase):
                     (subprocess, 'run', mac.run), (os, 'fpathconf', lambda fd, name: case)]:
                 s.enter_context(mock.patch.object(target, name, value))
             s.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            return disk.run_disk(mac.fs, self.binary, self.digest, REVISION, mac.fs if approved is None else approved, probe=probe)
+            return disk.run_disk(mac.fs, self.binary, self.digest, REVISION, mac.fs if approved is None else approved,
+                                 probe=probe, command=command)
 
     def test_every_filesystem_completes_one_full_lifecycle(self):
         for fs in ('apfs', 'case-sensitive-apfs', 'exfat', 'fat32'):
@@ -234,6 +235,20 @@ class DiskRunTests(unittest.TestCase):
                     result = json.loads(bridge.base64.b64decode(json.load(f)['stdout_base64']))
                 self.assertIn('exclusive_rename', result['compatible'])
 
+    def test_command_run_completes_or_stops_without_engine_tests(self):
+        mac = FakeMac('exfat')
+        with mock.patch.object(disk.m13_command_check, 'check', return_value={'result': 'passed'}) as check:
+            self.go(mac, approved='exfat-command', command=True)
+        self.assertTrue(check.call_args.kwargs['portable'])
+        self.assertFalse(any('--exact' in call for call in mac.calls))
+        self.assertFalse(os.path.exists(mac.image))
+        mac = FakeMac('apfs')
+        with mock.patch.object(disk.m13_command_check, 'check', side_effect=ValueError('differs')):
+            with self.assertRaises(disk.StageStopped) as stopped:
+                self.go(mac, approved='apfs-command', command=True)
+        self.assertEqual((stopped.exception.stage, mac.count('detach')), ('command check', 0))
+        self.assertTrue(os.path.exists(mac.image))
+
     def test_remounted_volume_blocks_probe_detach(self):
         mac = FakeMac('exfat')
         real = disk.m13_probe.probe
@@ -248,10 +263,12 @@ class DiskRunTests(unittest.TestCase):
         self.assertEqual((stopped.exception.stage, mac.count('detach')), ('detach', 0))
 
     def test_probe_and_full_run_approvals_are_not_interchangeable(self):
-        for approved, probe in (('exfat', True), ('exfat-probe', False)):
+        for approved, probe, command in (('exfat', True, False), ('exfat-probe', False, False),
+                                         ('exfat', False, True), ('exfat-command', False, False),
+                                         ('exfat-probe', True, True)):
             mac = FakeMac('exfat')
             with self.assertRaises(PermissionError):
-                self.go(mac, approved=approved, probe=probe)
+                self.go(mac, approved=approved, probe=probe, command=command)
             self.assertEqual(mac.calls, [])
 
     def test_failed_copy_test_leaves_disk_attached_and_image_present(self):

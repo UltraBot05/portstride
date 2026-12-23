@@ -19,6 +19,7 @@ import tempfile
 import m13_attach as attach
 import m13_evidence as evidence
 import m13_fixture_bridge as bridge
+import m13_command_check
 import m13_image_create as creation
 import m13_probe
 
@@ -133,8 +134,9 @@ def store_observation(archive, label, value, exit_code=0):
         archive, 'operation-450.json', ['observation', label], exit_code, json.dumps(value, sort_keys=True).encode(), b''))
 
 
-def run_disk(filesystem, binary, digest, revision, approved, probe=False):
-    if filesystem not in creation.FILESYSTEMS or approved != filesystem + ('-probe' if probe else ''):
+def run_disk(filesystem, binary, digest, revision, approved, probe=False, command=False):
+    kind = '-probe' if probe else '-command' if command else ''
+    if probe and command or filesystem not in creation.FILESYSTEMS or approved != filesystem + kind:
         raise PermissionError('approval must name this exact filesystem and kind of run')
     root = None
     stage = 'pins'
@@ -159,11 +161,18 @@ def run_disk(filesystem, binary, digest, revision, approved, probe=False):
             result = m13_probe.probe(mount)
             store_observation(archive, 'filesystem_compatibility_probe', result)
             print('probe:', json.dumps(result, sort_keys=True), flush=True)
-        for batch in () if probe else BATCHES:
+        if command:
+            stage = 'command check'
+            if file_digest(binary) != digest:
+                raise ValueError('program changed')
+            result = m13_command_check.check(binary, mount, portable=filesystem in ('exfat', 'fat32'))
+            store_observation(archive, 'copy_command_check', result)
+            print('command:', json.dumps(result, sort_keys=True), flush=True)
+        for batch in () if kind else BATCHES:
             stage = 'tests:' + batch
             print(stage, flush=True)
             bridge.run(root, binary, True, digest, revision, batch, digest, revision, filesystem, digest, revision)
-        if not probe:
+        if not kind:
             parents = recorded_parents(root, mount)
             if filesystem == 'fat32':
                 stage = 'size guard'
@@ -193,15 +202,16 @@ def main():
     parser.add_argument('test_binary', nargs='?')
     parser.add_argument('--reviewed-sha256')
     parser.add_argument('--probe', action='store_true', help='run only the compatibility probe')
+    parser.add_argument('--command', action='store_true', help='check the copy command instead of the engine tests')
     parser.add_argument('--reviewed-revision', required=True)
     parser.add_argument('--approved-disk', required=True, metavar='APPROVAL',
-                        help='the filesystem the owner approved for this one run, or FILESYSTEM-probe')
+                        help='the filesystem the owner approved for this one run, or FILESYSTEM-probe or FILESYSTEM-command')
     args = parser.parse_args()
     if not args.probe and not (args.test_binary and args.reviewed_sha256):
         parser.error('a full run needs the test binary and its reviewed digest')
     try:
         print('complete; evidence:', run_disk(args.filesystem, args.test_binary, args.reviewed_sha256,
-                                              args.reviewed_revision, args.approved_disk, args.probe))
+                                              args.reviewed_revision, args.approved_disk, args.probe, args.command))
     except StageStopped as stopped:
         print(f'{stopped}\ncause: {stopped.__cause__!r}\nrun: {stopped.root}', file=sys.stderr)
         raise SystemExit(1)
