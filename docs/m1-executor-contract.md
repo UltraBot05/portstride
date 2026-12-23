@@ -57,7 +57,7 @@ This is weaker than exclusive rename in two ways:
 - A program that replaces or writes to the empty file between step 3 and the rename can lose that data. This is inside the trusted-directory assumption below, but exclusive rename would have refused.
 - A crash or disconnect between steps 2 and 4 can leave an empty file with the final name. No resume or cleanup exists for it in M1.
 
-Empty exFAT files may share an inode number, so another program's empty file may be mistaken for ours. A file with data is not.
+Inode numbers of empty exFAT files are provisional. The probe saw different numbers for different files, but this is not guaranteed, so another program's empty file might be mistaken for ours. A file with data is not.
 
 ## Threat model and limits
 

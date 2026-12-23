@@ -1,6 +1,6 @@
 # M1.3 real-volume validation plan
 
-Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). The [exFAT probe](#exfat-probe-results) found that the current copy engine cannot commit files there. exFAT, FAT32 and the acceptance criteria remain open.
+Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT passed the same day, after the copy engine gained a commit method for it; see [its results](#exfat-copy-results). FAT32 and the acceptance criteria remain open.
 
 ## Prerequisites and lifecycle
 
@@ -280,4 +280,30 @@ The effects are read from the source, not observed: no copy test ran on exFAT. T
 
 An independent review found no overwrite or false success beyond the documented limits. It found that the benchmark and metadata tests would have failed on exFAT because they treated `._` files as errors; both now accept only that omission.
 
-These are tested only on the host's APFS storage, by simulating the unsupported rename. The changed inode number cannot be simulated there. No copy has run on exFAT.
+Before the disk run, these were tested only on the host's APFS storage by simulating the unsupported rename.
+
+## exFAT copy results
+
+On 2026-12-23, under one owner approval for two images, the extended probe and then the full copy tests each completed once on disposable exFAT images. Both used macOS 27.3 (26C62), arm64, and revision `b6cc5e030290b4a27adf71cb56474c1510cc9253`. The test binary had SHA-256 `34aa59d2d0739202c4387096c3274e57fe5852d52ce55605ecf8e629ae4d53fe`.
+
+The probe found that:
+
+- Renaming a finished file over the empty reservation worked with both files open, for a file with data and an empty one. The stage's `._` file did not remain under its old name.
+- A file's inode number and modification time changed when its first data was flushed, not when it was written. A source that is still being flushed can therefore be reported as changed, which stops the copy safely.
+- An empty file's inode number changed when it was renamed. The open file and its new name still agreed. The empty files observed had different numbers.
+- `chmod` returned success, but the metadata test below shows that modes stay 0700.
+
+All eight copy tests then passed. The runner's own hashing found 643 equal source and destination pairs and exactly the two deliberate conflicts, whose destinations kept their original bytes. It ignored 653 `._` files that macOS created. Detach and image removal were verified for both images. A separate check found every archived record (42 and 180) matching its digest, no nonzero command exit and no attached image.
+
+Times are nanoseconds from a debug build with uncontrolled cache state, and exclude the warm-up. They are not a fair comparison with APFS.
+
+| Workload | Files | Bytes per run | Min / median / max |
+| --- | ---: | ---: | --- |
+| Small | 100 | 3,200 | 3,538,299,250 / 3,566,295,917 / 3,611,924,792 |
+| Nested | 3 | 4,224 | 117,786,083 / 118,815,292 / 121,240,834 |
+| Mixed | 5 | 1,118,242 | 250,253,375 / 251,250,625 / 260,809,667 |
+| Sequential | 1 | 4,194,304 | 305,771,584 / 306,621,583 / 308,087,500 |
+
+File bytes were copied. The modification time and extended attribute were not preserved. Files and folders always reported mode 0700, no ACL entry was present, and the sparse source was fully allocated, so those properties could not be compared.
+
+These runs used a disk image, not a physical drive. They do not cover power loss, disconnects, or another program changing the reservation during a commit.

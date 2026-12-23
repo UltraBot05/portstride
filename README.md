@@ -23,7 +23,7 @@ Real-volume results, using disposable disk images:
 | --- | --- |
 | APFS, case-insensitive | Passed |
 | APFS, case-sensitive | Passed |
-| exFAT | Not tested; [support has been added](docs/m1-3-validation-plan.md#exfat-probe-results) but has only run in simulation |
+| exFAT | [Passed](docs/m1-3-validation-plan.md#exfat-copy-results) |
 | FAT32 | Not tested |
 
 No physical or removable drives have been tested.
