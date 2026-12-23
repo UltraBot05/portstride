@@ -4,7 +4,7 @@
 portstride copy <file or folder>... --destination <folder> --accept-metadata-loss
 ```
 
-`copy` puts each selected file or folder into the destination folder under its own name. It is new, and has been tested on throwaway folders on an APFS drive. The copy engine beneath it has also passed tests on [exFAT and FAT32 disk images](m1-3-validation-plan.md), but the command itself has not run on those, or on a physical external drive. Keep your originals.
+`copy` puts each selected file or folder into the destination folder under its own name. It is new. It has been tested on [disposable APFS and exFAT disk images](m1-3-validation-plan.md#copy-command-results), but not on a physical external drive. On FAT32, only the copy engine beneath it has been tested. Keep your originals.
 
 ## What it does
 
@@ -31,6 +31,7 @@ It never overwrites, moves or deletes your files. Ctrl-C stops it and removes th
 ## Limits
 
 - The destination must belong to you and not be writable by other users, and neither may its parent folders. Permission bits are checked, ACLs are not. Volumes that ignore ownership report every file as yours, so the check means little there.
+- Copying a folder from exFAT or FAT32 is usually reported as incomplete, because macOS keeps `._` metadata files there and they are not copied. Check the list: if it holds only `._` files, every ordinary file was copied.
 - Some external drives may give their top folder group-write permission. Those would be refused. This has not been checked on real drives.
 - Do not change the source or destination during a copy. Many changes are detected and stop it, but not all. Files added to a source folder after it was checked may go unnoticed.
 - Names must be valid Unicode without control or text-direction characters. Destinations other than APFS also refuse names that Windows cannot use, such as `what?.txt`. One such name refuses the whole selection.

@@ -1,6 +1,6 @@
 # M1.3 real-volume validation plan
 
-Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT passed the same day, after the copy engine gained a commit method for it; see [its results](#exfat-copy-results). FAT32 passed too; see [its results](#fat32-copy-results). All four planned filesystems have now passed on disposable images. A [release-build baseline](#release-build-baseline) and a [copy command](copy.md) followed on the same day. The M1 acceptance review remains open.
+Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT passed the same day, after the copy engine gained a commit method for it; see [its results](#exfat-copy-results). FAT32 passed too; see [its results](#fat32-copy-results). All four planned filesystems have now passed on disposable images. A [release-build baseline](#release-build-baseline) and a [copy command](copy.md) followed on the same day. The command itself then passed on exFAT and APFS images; see [its results](#copy-command-results). The M1 acceptance review remains open.
 
 ## Prerequisites and lifecycle
 
@@ -342,3 +342,23 @@ Measured on 2026-12-23 with the release build of `portstride copy`, on an Apple 
 | 1 file of 1 GiB | 1,073,741,824 | 3.536 s (304 MB/s) | 0.209 s |
 
 The two columns are not equivalent. Portstride flushes, reads back and hashes every file; this `cp` command requests none of that, so its times are context rather than a target. M2 changes should be compared with the Portstride column, using the same verification. No equivalent external tool has been measured, and neither has an external drive.
+
+## Copy command results
+
+On 2026-12-23, `tools/m13_disk_run.py --command` ran the release build of `portstride copy` once on a disposable exFAT image and once on a disposable case-insensitive APFS image. Both runs used macOS 27.3, arm64, revision `6b28f1cbb474c78dee898c1b35638fd4d3b9afc5` and the program with SHA-256 `f14b2c117d104c002b9331033f7f21211876e2b650a2fb086aaccdd24e509e5a`.
+
+| Check | exFAT | APFS |
+| --- | --- | --- |
+| Copy a folder and a file to the top folder | Contents matched | Contents matched |
+| Repeat the same copy | Refused, nothing changed | Refused, nothing changed |
+| Copy a folder holding `what?.txt` | Refused, nothing written | Copied |
+| Copy the folder back to the host | Contents matched; exit 3 | Contents matched; exit 0 |
+| Send SIGTERM during a 40 MiB file | Stopped, nothing left | Stopped, nothing left |
+
+**Copying back from exFAT is reported as incomplete.** macOS had created seven `._` files beside the copied items. The command listed each as not copied, so it exited 3 although every ordinary file arrived.
+
+The top folder had mode 0700 on exFAT and 0755 on APFS, and belonged to the user. These images were mounted inside a private folder, so a drive mounted normally may differ.
+
+An earlier exFAT run on the same day, at revision `ad61a89`, stopped at the first comparison. exFAT lists accented names in decomposed Unicode form, and the checking script compared them exactly. A read-only inspection found every expected entry, and the three files with known contents matched. The script now compares composed forms. The owner approved removing that image and running again.
+
+Detach and removal were verified for all three images, every archived record matched its digest, and no image remained attached. FAT32 was not run with the command. Neither was a physical drive, an unplugged drive or a power loss.
