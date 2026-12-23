@@ -1,6 +1,6 @@
 # M1.3 real-volume validation plan
 
-Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT passed the same day, after the copy engine gained a commit method for it; see [its results](#exfat-copy-results). FAT32 and the acceptance criteria remain open.
+Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT passed the same day, after the copy engine gained a commit method for it; see [its results](#exfat-copy-results). FAT32 passed too; see [its results](#fat32-copy-results). All four planned filesystems have now passed on disposable images. A release-build baseline, a user-facing copy command and the M1 acceptance review remain open.
 
 ## Prerequisites and lifecycle
 
@@ -307,3 +307,26 @@ Times are nanoseconds from a debug build with uncontrolled cache state, and excl
 File bytes were copied. The modification time and extended attribute were not preserved. Files and folders always reported mode 0700, no ACL entry was present, and the sparse source was fully allocated, so those properties could not be compared.
 
 These runs used a disk image, not a physical drive. They do not cover power loss, disconnects, or another program changing the reservation during a commit.
+
+## FAT32 copy results
+
+On 2026-12-23, under one owner approval for two images, the probe and then the full copy tests each completed once on disposable FAT32 images. Both used macOS 27.3 (26C62), arm64, and revision `740443af2e7f05c3058689122b2714940360f161`. The test binary had SHA-256 `3e533031db113f805ecc02432cf987edff19047e079e0a301d407474b53035fb`.
+
+The probe gave the same answers as exFAT for every compatibility check: exclusive rename to a free name is unsupported, the reserved commit works for a file with data and an empty one, and a file's inode number changes when its first data is flushed.
+
+All eight copy tests passed. The runner's own hashing found 643 equal source and destination pairs and exactly the two deliberate conflicts, whose destinations kept their original bytes. It ignored 653 `._` files that macOS created.
+
+The file-size test offered a sparse source of 4,294,967,296 bytes, one byte over the limit, from the host volume. The volume had more free space than that, and the copy was refused as too large before a staging file was created. A file of exactly 4,294,967,295 bytes was checked only against the limit rule, not copied.
+
+Detach and image removal were verified for both images. A separate check found every archived record (43 and 183) matching its digest, no nonzero command exit and no attached image.
+
+Times are nanoseconds from a debug build with uncontrolled cache state, and exclude the warm-up. They are not a fair comparison with other filesystems.
+
+| Workload | Files | Bytes per run | Min / median / max |
+| --- | ---: | ---: | --- |
+| Small | 100 | 3,200 | 4,642,055,125 / 4,701,803,791 / 4,730,169,292 |
+| Nested | 3 | 4,224 | 151,745,459 / 154,929,208 / 157,936,291 |
+| Mixed | 5 | 1,118,242 | 303,665,250 / 309,484,208 / 310,086,542 |
+| Sequential | 1 | 4,194,304 | 319,328,584 / 322,315,708 / 323,658,083 |
+
+The metadata results and the limits of these runs are the same as for [exFAT](#exfat-copy-results).

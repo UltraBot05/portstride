@@ -24,7 +24,7 @@ Real-volume results, using disposable disk images:
 | APFS, case-insensitive | Passed |
 | APFS, case-sensitive | Passed |
 | exFAT | [Passed](docs/m1-3-validation-plan.md#exfat-copy-results) |
-| FAT32 | Not tested |
+| FAT32 | [Passed](docs/m1-3-validation-plan.md#fat32-copy-results), including refusal of a file over the 4 GiB limit |
 
 No physical or removable drives have been tested.
 
