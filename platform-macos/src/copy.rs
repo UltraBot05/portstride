@@ -58,6 +58,8 @@ pub enum Status {
     FolderCreated,
     /// Not a regular file or folder; the reason says what it is.
     NotCopied(&'static str),
+    /// A `._` file holding only metadata, whose loss the caller accepted.
+    MetadataNotCopied,
     Failed(String),
     Cancelled,
     NotAttempted,
@@ -81,11 +83,15 @@ impl Report {
             .filter(|item| matches!(item.status, Status::Copied { .. }))
             .count()
     }
-    /// Every planned file and folder was copied, and nothing was left behind.
+    /// Every planned file and folder was copied, apart from metadata the caller
+    /// agreed to lose, and nothing was left behind.
     pub fn complete(&self) -> bool {
         self.items.iter().all(|item| {
             item.residue.is_none()
-                && matches!(item.status, Status::Copied { .. } | Status::FolderCreated)
+                && matches!(
+                    item.status,
+                    Status::Copied { .. } | Status::FolderCreated | Status::MetadataNotCopied
+                )
         })
     }
 }
@@ -96,7 +102,9 @@ fn unsupported(kind: UnsupportedKind) -> &'static str {
         UnsupportedKind::HardLink => "file with several hard links",
         UnsupportedKind::Special => "not a regular file or folder",
         UnsupportedKind::SelectedDirectory => "folder",
-        UnsupportedKind::AppleDouble => "macOS metadata file for another file",
+        UnsupportedKind::AppleDouble | UnsupportedKind::MetadataSidecar => {
+            "file with a macOS metadata name"
+        }
         UnsupportedKind::FolderIcon => "macOS folder icon",
     }
 }
@@ -121,7 +129,11 @@ fn plan_refusal(parent: &Path, selected: &Path, error: PlanError) -> Refusal {
         }
         PlanError::Collision => refuse(
             selected,
-            "its name already exists in the destination, or two names inside it differ only by case",
+            "this name already exists in the destination; rename one or choose another folder",
+        ),
+        PlanError::NamesDifferByCase(path) => refuse(
+            parent.join(join(&path)),
+            "another name in this folder differs only by case; rename one",
         ),
         PlanError::DestinationInsideSource => {
             refuse(selected, "the destination is inside this folder")
@@ -174,7 +186,10 @@ fn check_space(
         if capabilities.max_file_bytes.is_some_and(|max| *bytes > max) {
             return Err(refuse(
                 path,
-                format!("{bytes} bytes is more than one file can hold on this destination"),
+                format!(
+                    "this file has {bytes} bytes, but the destination format holds at most {} per file. Choose a drive formatted as exFAT or APFS. Reformatting this one erases everything on it, so back it up first",
+                    capabilities.max_file_bytes.unwrap_or_default()
+                ),
             ));
         }
         total = total
@@ -184,7 +199,9 @@ fn check_space(
     match capabilities.available_bytes {
         Some(free) if total > free => Err(refuse(
             destination,
-            format!("not enough free space: {total} bytes needed, {free} available"),
+            format!(
+                "not enough free space: {total} bytes needed, {free} available. Free some space, choose another destination or select less"
+            ),
         )),
         _ => Ok(total),
     }
@@ -301,6 +318,7 @@ fn describe(result: ItemResult) -> Item {
         Outcome::Committed(done, ..) => Status::Copied {
             bytes: done.progress.verified,
         },
+        Outcome::Unsupported(UnsupportedKind::MetadataSidecar) => Status::MetadataNotCopied,
         Outcome::Unsupported(kind) => Status::NotCopied(unsupported(kind)),
         Outcome::DirectoryCreationUncertain { error } => {
             left = Some("a folder with this name may have been created".to_owned());
@@ -438,8 +456,13 @@ mod tests {
         capabilities.max_file_bytes = Some(60);
         assert_eq!(check(&capabilities).unwrap(), 110);
         capabilities.available_bytes = Some(109);
-        assert_eq!(check(&capabilities).unwrap_err().path, Path::new("to"));
+        let refusal = check(&capabilities).unwrap_err();
+        assert_eq!(refusal.path, Path::new("to"));
+        assert!(refusal.reason.contains("Free some space"));
         capabilities.max_file_bytes = Some(59);
-        assert_eq!(check(&capabilities).unwrap_err().path, Path::new("a"));
+        let refusal = check(&capabilities).unwrap_err();
+        assert_eq!(refusal.path, Path::new("a"));
+        assert!(refusal.reason.contains("exFAT"));
+        assert!(refusal.reason.contains("erases"));
     }
 }

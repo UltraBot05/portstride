@@ -1,6 +1,6 @@
 # M1.3 real-volume validation plan
 
-Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT passed the same day, after the copy engine gained a commit method for it; see [its results](#exfat-copy-results). FAT32 passed too; see [its results](#fat32-copy-results). All four planned filesystems have now passed on disposable images. A [release-build baseline](#release-build-baseline) and a [copy command](copy.md) followed on the same day. The command itself then passed on exFAT and APFS images; see [its results](#copy-command-results). The M1 acceptance review remains open.
+Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT passed the same day, after the copy engine gained a commit method for it; see [its results](#exfat-copy-results). FAT32 passed too; see [its results](#fat32-copy-results). All four planned filesystems have now passed on disposable images. A [release-build baseline](#release-build-baseline) and a [copy command](copy.md) followed on the same day. The command itself then passed on exFAT and APFS images; see [its results](#copy-command-results). The [M1 acceptance review](m1-acceptance-review.md) followed.
 
 ## Prerequisites and lifecycle
 
@@ -355,7 +355,7 @@ On 2026-12-23, `tools/m13_disk_run.py --command` ran the release build of `ports
 | Copy the folder back to the host | Contents matched; exit 3 | Contents matched; exit 0 |
 | Send SIGTERM during a 40 MiB file | Stopped, nothing left | Stopped, nothing left |
 
-**Copying back from exFAT is reported as incomplete.** macOS had created seven `._` files beside the copied items. The command listed each as not copied, so it exited 3 although every ordinary file arrived.
+**Copying back from exFAT is reported as incomplete.** macOS had created seven `._` files beside the copied items. The command listed each as not copied, so it exited 3 although every ordinary file arrived. The M1 review later changed this: recognized `._` files are counted and the copy exits 0. That change has not been run on exFAT.
 
 The top folder had mode 0700 on exFAT and 0755 on APFS, and belonged to the user. These images were mounted inside a private folder, so a drive mounted normally may differ.
 

@@ -103,10 +103,14 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if shown.is_some() {
         say!(std::io::stderr());
     }
-    let mut waiting = 0usize;
+    let (mut waiting, mut sidecars) = (0usize, 0usize);
     for item in &report.items {
         let line = match &item.status {
             Status::Copied { .. } | Status::FolderCreated => None,
+            Status::MetadataNotCopied => {
+                sidecars += 1;
+                None
+            }
             Status::NotCopied(reason) => Some(format!("Not copied ({reason})")),
             Status::Failed(reason) => Some(format!("Failed ({reason})")),
             Status::Cancelled => Some("Cancelled".to_owned()),
@@ -127,6 +131,17 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         "{} copied and verified.",
         plural(report.copied())
     );
+    if sidecars > 0 {
+        let (s, were) = if sidecars == 1 {
+            ("", "was")
+        } else {
+            ("s", "were")
+        };
+        say!(
+            std::io::stdout(),
+            "{sidecars} hidden macOS metadata file{s} (._) {were} not copied, as you accepted."
+        );
+    }
     if report.complete() {
         return Ok(ExitCode::SUCCESS);
     }

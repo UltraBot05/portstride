@@ -17,13 +17,15 @@ It never overwrites, moves or deletes your files. Ctrl-C stops it and removes th
 ## What is not copied
 
 - **Metadata.** Dates, permissions, ACLs, extended attributes, Finder tags and resource forks are lost. New files are readable only by you. `--accept-metadata-loss` confirms that you accept this.
-- **Some items inside a folder.** Symbolic links, files with several hard links, special files, `._` metadata files and custom folder icons are listed as not copied. The rest of the folder is copied, and the result is reported as incomplete.
+- **Some items inside a folder.** Symbolic links, files with several hard links, special files and custom folder icons are listed as not copied. The rest of the folder is copied, and the result is reported as incomplete.
+
+- **Hidden `._` files.** macOS keeps metadata in these on volumes such as exFAT. One that sits beside its main file and has the right format is counted, not listed, and does not make the copy incomplete, because you accepted metadata loss. Any other `._` file is listed as not copied.
 
 ## Exit codes
 
 | Code | Meaning |
 | ---: | --- |
-| 0 | Everything selected was copied and verified |
+| 0 | Everything selected was copied and verified, apart from accepted metadata |
 | 1 | Refused; nothing was copied |
 | 2 | Invalid command, or metadata loss not accepted |
 | 3 | Incomplete; the output lists what was not copied |
@@ -31,12 +33,11 @@ It never overwrites, moves or deletes your files. Ctrl-C stops it and removes th
 ## Limits
 
 - The destination must belong to you and not be writable by other users, and neither may its parent folders. Permission bits are checked, ACLs are not. Volumes that ignore ownership report every file as yours, so the check means little there.
-- Copying a folder from exFAT or FAT32 is usually reported as incomplete, because macOS keeps `._` metadata files there and they are not copied. Check the list: if it holds only `._` files, every ordinary file was copied.
 - Some external drives may give their top folder group-write permission. Those would be refused. This has not been checked on real drives.
 - Do not change the source or destination during a copy. Many changes are detected and stop it, but not all. Files added to a source folder after it was checked may go unnoticed.
 - Names must be valid Unicode without control or text-direction characters. Destinations other than APFS also refuse names that Windows cannot use, such as `what?.txt`. One such name refuses the whole selection.
 - Two selected names that differ only in how an accent is encoded are found at the second file, not in the first check. Nothing is overwritten.
 - One selection can hold 100,000 items and 64 nested folders. Folders on another volume must be selected separately.
-- A flush does not guarantee that data survives a power cut. An interrupted copy cannot be resumed.
+- A flush does not guarantee that data survives a power cut. An interrupted copy cannot be resumed. If Portstride is force-quit, a `.portstride-…` temporary file stays in the destination; you can delete it.
 - After an incomplete folder copy, a repeat is refused because the folder now exists. Remove the partial copy yourself or choose another destination.
 - iCloud files that are not downloaded are untested.

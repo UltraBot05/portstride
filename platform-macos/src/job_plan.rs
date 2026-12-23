@@ -30,6 +30,7 @@ pub(super) enum PlanError {
     LimitExceeded,
     NameNotAllowed(Vec<OsString>),
     CrossesVolume(Vec<OsString>),
+    NamesDifferByCase(Vec<OsString>),
     SelectedUnsupported(UnsupportedKind),
 }
 impl From<io::Error> for PlanError {
@@ -67,6 +68,9 @@ pub(super) enum UnsupportedKind {
     SelectedDirectory,
     /// A `._` file, which may hold another file's metadata. Reported, never copied.
     AppleDouble,
+    /// A `._` file in AppleDouble format beside its main file: metadata macOS
+    /// stores separately on volumes such as exFAT.
+    MetadataSidecar,
     /// The `Icon\r` file of a folder with a custom icon. Its image is a resource
     /// fork, which is metadata, so the file has no contents worth copying.
     FolderIcon,
@@ -538,6 +542,19 @@ pub(super) fn occupied(destination: &OwnedFd, name: &OsStr) -> io::Result<bool> 
     Ok(false)
 }
 
+/// Whether a planned regular file starts with the AppleDouble magic number. Any
+/// doubt answers no, which keeps the file listed as not copied.
+fn apple_double_header(directory: &OwnedFd, name: &OsStr, expected: &Stat) -> bool {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(file) = fs::openat(directory, name, flags, Mode::empty()) else {
+        return false;
+    };
+    let mut magic = [0; 4];
+    fs::fstat(&file).is_ok_and(|stat| identity(&stat) == identity(expected))
+        && rustix::io::read(&file, &mut magic) == Ok(4)
+        && magic == [0, 5, 0x16, 7]
+}
+
 struct SelectionPlanner {
     behavior: NameBehavior,
     items: Vec<PlannedItem>,
@@ -627,16 +644,28 @@ impl SelectionPlanner {
         }
         names.sort();
         let mut folded = BTreeSet::new();
-        for name in names {
+        for name in &names {
             let mut child = path.to_vec();
-            child.push(name);
+            child.push(name.clone());
             let key = child
                 .last()
                 .map(|name| name.to_string_lossy().to_lowercase());
             if !key.is_some_and(|key| folded.insert(key)) {
-                return Err(PlanError::Collision);
+                return Err(PlanError::NamesDifferByCase(child));
             }
+            let index = self.items.len();
             self.add(directory, child, expected.st_dev as u64)?;
+            let has_main_file = name
+                .as_bytes()
+                .strip_prefix(b"._")
+                .is_some_and(|main| names.binary_search(&OsStr::from_bytes(main).into()).is_ok());
+            if let Some(item) = self.items.get_mut(index)
+                && item.kind == ItemKind::Unsupported(UnsupportedKind::AppleDouble)
+                && has_main_file
+                && apple_double_header(directory, name, &item.stat)
+            {
+                item.kind = ItemKind::Unsupported(UnsupportedKind::MetadataSidecar);
+            }
         }
         if !same_snapshot(expected, &fs::fstat(directory)?) {
             return Err(PlanError::DirectoryAlias);

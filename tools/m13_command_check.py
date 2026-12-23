@@ -6,6 +6,7 @@ Payload stays well under the 64 MiB fixture limit.
 """
 import hashlib
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -93,11 +94,10 @@ def check(binary, mount, portable):
 
         os.mkdir(host + '/back', 0o700)
         code, output = copy('copy back', [mount + '/My Folder'], host + '/back')
-        skipped = [line for line in output.splitlines() if line.startswith('Not copied')]
-        expect(all('/._' in line for line in skipped), 'an ordinary file was not copied back')
-        expect(code == (3 if skipped else 0), f'copy back exited {code}: {output}')
+        expect(code == 0, f'copy back exited {code}: {output}')
+        skipped = re.search(r'^(\d+) hidden macOS metadata file', output, re.MULTILINE)
         expect(tree(host + '/back/My Folder', sidecars=True) == original, 'round trip differs')
-        report['sidecars_skipped_on_copy_back'] = len(skipped)
+        report['sidecars_skipped_on_copy_back'] = int(skipped[1]) if skipped else 0
 
         before = set(os.listdir(mount))
         process = subprocess.Popen(command(binary, [host + '/from/big'], mount), stdout=subprocess.PIPE,

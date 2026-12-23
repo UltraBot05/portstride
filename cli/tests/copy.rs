@@ -355,3 +355,99 @@ fn partial_folders_are_pointed_out() {
     assert!(text(&output).contains("remain in the destination"));
     assert!(text(&output).contains("Portstride did not change the source"));
 }
+
+#[test]
+fn a_killed_copy_never_looks_finished_and_can_be_repeated() {
+    let (_, source, destination) = setup();
+    let big = source.join("big");
+    fs::File::create(&big)
+        .unwrap()
+        .set_len(48 * 1024 * 1024)
+        .unwrap();
+    let mut child = command(&[&big], &destination)
+        .arg("--accept-metadata-loss")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while entries(&destination).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    child.kill().unwrap();
+    assert_eq!(
+        child.wait().unwrap().code(),
+        None,
+        "copy ended before the kill"
+    );
+    let left = entries(&destination);
+    assert_eq!(left.len(), 1);
+    assert!(left[0].starts_with(".portstride-"), "{left:?}");
+    assert_eq!(fs::metadata(&big).unwrap().len(), 48 * 1024 * 1024);
+
+    let output = copy(&[&big], &destination);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(entries(&destination), [left[0].clone(), "big".into()]);
+}
+
+#[test]
+fn a_failed_write_leaves_no_partial_file() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a"), b"small").unwrap();
+    fs::write(folder.join("b"), vec![1; 4 << 20]).unwrap();
+    fs::write(folder.join("c"), b"later").unwrap();
+    // The system refuses to grow any file past 1 MiB, as a full disk would.
+    let output = shell(
+        "trap '' XFSZ; ulimit -f 2048; exec \"$@\"",
+        std::slice::from_ref(&folder),
+        &destination,
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    assert!(text(&output).contains("Failed"), "{}", text(&output));
+    assert!(text(&output).contains("Not attempted: \"folder/c\""));
+    assert_eq!(entries(&destination.join("folder")), ["a"]);
+}
+
+#[test]
+fn macos_sidecars_are_counted_as_accepted_metadata_loss() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let header = [0, 5, 0x16, 7, 0, 2, 0, 0];
+    fs::write(folder.join("photo"), b"photo").unwrap();
+    fs::write(folder.join("._photo"), header).unwrap();
+    let output = copy(&[&folder], &destination);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        text(&output).contains("1 hidden macOS metadata file (._) was not copied"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(entries(&destination.join("folder")), ["photo"]);
+
+    // Without its main file, or without the format's header, it may be real data.
+    let other = source.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("._alone"), header).unwrap();
+    fs::write(other.join("notes"), b"notes").unwrap();
+    fs::write(other.join("._notes"), b"my own text").unwrap();
+    let output = copy(&[&other], &destination);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    for name in ["other/._alone", "other/._notes"] {
+        assert!(text(&output).contains(name), "{}", text(&output));
+    }
+}
+
+#[test]
+fn an_existing_name_is_described_as_such() {
+    let (_, source, destination) = setup();
+    fs::write(source.join("file"), b"new").unwrap();
+    fs::write(destination.join("file"), b"old").unwrap();
+    let output = copy(&[&source.join("file")], &destination);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output).contains("already exists in the destination"));
+    assert!(!text(&output).contains("differ only"), "{}", text(&output));
+}
