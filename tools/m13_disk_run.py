@@ -111,6 +111,23 @@ def scripted_stage(module, args, archive, output):
         os.close(sink)
 
 
+def recorded_parents(root, mount):
+    with open(root + '/manifest.jsonl', encoding='utf-8') as f:
+        return [mount + '/' + r['name'] for r in map(json.loads, f) if r['state'] == 'fixture_parent_created']
+
+
+def check_size_guard(archive, binary, digest, parent):
+    """Offer a sparse source one byte over the FAT32 limit; it must be refused."""
+    if file_digest(binary) != digest:
+        raise ValueError('test binary changed')
+    log = bridge.Archive(archive, 460)
+    bridge.verify_test_names(binary, bridge.LIMIT_TESTS, log)
+    # The volume cannot hold the source, so it gets its own folder, removed afterwards.
+    with tempfile.TemporaryDirectory(prefix='portstride-m13-host-', dir='/private/tmp') as host:
+        for test in bridge.LIMIT_TESTS:
+            bridge.run_test(binary, parent, test, log, {'PORTSTRIDE_M13_HOST_DIR': host})
+
+
 def store_observation(archive, label, value, exit_code=0):
     evidence.checkpoint(archive, 'operation-450.json', evidence.store_command(
         archive, 'operation-450.json', ['observation', label], exit_code, json.dumps(value, sort_keys=True).encode(), b''))
@@ -147,10 +164,13 @@ def run_disk(filesystem, binary, digest, revision, approved, probe=False):
             print(stage, flush=True)
             bridge.run(root, binary, True, digest, revision, batch, digest, revision, filesystem, digest, revision)
         if not probe:
+            parents = recorded_parents(root, mount)
+            if filesystem == 'fat32':
+                stage = 'size guard'
+                check_size_guard(archive, binary, digest, parents[-1])
+                print('size guard: passed', flush=True)
             stage = 'audit'
-            with open(root + '/manifest.jsonl', encoding='utf-8') as f:
-                names = [r['name'] for r in map(json.loads, f) if r['state'] == 'fixture_parent_created']
-            audit = audit_copies([mount + '/' + name for name in names])
+            audit = audit_copies(parents)
             store_observation(archive, 'independent_byte_audit', audit, 0 if audit['passed'] else 1)
             print('audit:', audit, flush=True)
             if not audit['passed']:

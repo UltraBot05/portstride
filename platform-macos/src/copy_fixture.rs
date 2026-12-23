@@ -1560,3 +1560,53 @@ fn vanished_reservation_is_reported_as_unknown_with_every_cleanup_error() {
         "{errors}"
     );
 }
+
+// The destination volume cannot hold the source, so the source lives in a separate
+// private directory. It is sparse, and the hook stops the copy before any write.
+#[test]
+#[ignore = "requires a FAT32 fixture volume and a private host directory"]
+fn fat32_refuses_a_file_one_byte_over_its_limit_before_staging() {
+    let host = PathBuf::from(std::env::var_os("PORTSTRIDE_M13_HOST_DIR").unwrap());
+    let fixture = Fixture::new(b"unrelated").unwrap();
+    let capabilities = crate::probe(&fixture.root);
+    assert_eq!(capabilities.filesystem.as_deref(), Some("msdos"));
+    assert_eq!(capabilities.max_file_bytes, Some(4_294_967_295));
+    let size = 4_294_967_296;
+    assert!(
+        capabilities.available_bytes.unwrap() > size,
+        "capacity must not be the reason for refusal"
+    );
+    let host_dir = fs::open(&host, DIR_FLAGS, Mode::empty()).unwrap();
+    let source = File::from(
+        fs::openat(
+            &host_dir,
+            "source",
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .unwrap(),
+    );
+    source.set_len(size).unwrap();
+    source.sync_all().unwrap();
+    let mut authorization = fixture.authorization_request();
+    authorization.source_dir = &host_dir;
+    authorization.source = &source;
+    let request = Request::new(
+        Authorization::authorize(authorization).unwrap(),
+        &fixture.stage,
+    );
+    let failure = crate::copy_transaction::copy_with_hook(
+        &request,
+        MetadataPolicy::BytesOnlyAcknowledged,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_, _| Err(io::Error::other("size guard did not stop the copy")),
+    )
+    .unwrap_err();
+    assert_eq!(failure.cause.to_string(), "file too large");
+    assert_eq!(failure.staging, StageDisposition::NotCreated);
+    assert_eq!(failure.commit, CommitState::NotCommitted);
+    assert!(!fixture.root.join("destination").exists());
+    assert!(!fixture.root.join(&fixture.stage).exists());
+    assert!(check_limits(size - 1, None, capabilities.max_file_bytes).is_ok());
+    println!("size_guard refused_bytes={size} limit_bytes=4294967295 stage_created=false");
+}

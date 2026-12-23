@@ -33,6 +33,8 @@ NEXT_TESTS = (
 )
 BENCHMARK_TESTS = ('copy_orchestrator::tests::bounded_sequential_benchmark_evidence',)
 METADATA_TESTS = ('copy_orchestrator::tests::bounded_metadata_observation',)
+# Run by the disk runner on FAT32 only, outside the numbered batches.
+LIMIT_TESTS = ('copy_transaction::copy_fixture::fat32_refuses_a_file_one_byte_over_its_limit_before_staging',)
 PRIOR_DIGEST = '913dccfae890d1a979c79725a7902d39000deb7700c41c9dd3e1bac997febac8'
 PRIOR_REVISION = '893f4b69c297709fd1f34fd9eb0c837399392d6f'
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -172,13 +174,14 @@ class TestFailure(RuntimeError):
         self.result = result
 
 
-def run_test(binary, parent, name, archive=None):
-    if name not in TESTS + NEXT_TESTS + BENCHMARK_TESTS + METADATA_TESTS:
+def run_test(binary, parent, name, archive=None, extra_env=None):
+    if name not in TESTS + NEXT_TESTS + BENCHMARK_TESTS + METADATA_TESTS + LIMIT_TESTS:
         raise ValueError('test not approved by this bridge')
     env = os.environ.copy()
     env['TMPDIR'] = parent
+    env.update(extra_env or {})
     args = [binary, name, '--exact', '--test-threads=1']
-    if name in BENCHMARK_TESTS + METADATA_TESTS:
+    if name in BENCHMARK_TESTS + METADATA_TESTS + LIMIT_TESTS:
         args.extend(['--ignored', '--nocapture'])
     result = archive.command(args, env=env) if archive else subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     if result.returncode or b'test result: ok. 1 passed; 0 failed' not in result.stdout:

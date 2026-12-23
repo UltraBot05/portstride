@@ -51,6 +51,8 @@ def fake_test_output(parent, name):
         tree('cancel', {'a': b'7'})
     elif short.startswith('hundreds'):
         tree('many', {f'file{i:03}': bytes([i % 256]) for i in range(201)})
+    elif short.startswith('fat32_refuses'):
+        put(f'{parent}/limit/source', b'unrelated')
     elif short.startswith('bounded_sequential'):
         for run in range(4):
             tree(f'bench{run}', {f'f{i}': b'x' for i in range(109)})
@@ -117,7 +119,7 @@ class FakeMac:
         elif argv[0] == '/usr/bin/git':
             out = REVISION.encode() + b'\n' if 'rev-parse' in argv else b''
         elif argv[1:] == ['--list']:
-            names = bridge.TESTS + bridge.NEXT_TESTS + bridge.BENCHMARK_TESTS + bridge.METADATA_TESTS
+            names = bridge.TESTS + bridge.NEXT_TESTS + bridge.BENCHMARK_TESTS + bridge.METADATA_TESTS + bridge.LIMIT_TESTS
             out = ''.join(n + ': test\n' for n in names).encode()
         elif argv[2:3] == ['--exact']:
             if self.fail_test and self.fail_test in argv[1]:
@@ -198,6 +200,21 @@ class DiskRunTests(unittest.TestCase):
                 with open(archive + '/operation-450.json') as f:
                     audit = json.loads(bridge.base64.b64decode(json.load(f)['stdout_base64']))
                 self.assertEqual((audit['matched'], audit['expected_conflicts']), (643, 2))
+
+    def test_size_guard_runs_once_and_only_on_fat32(self):
+        for fs, expected in (('exfat', 0), ('fat32', 1)):
+            with self.subTest(fs=fs):
+                mac = FakeMac(fs)
+                self.go(mac)
+                self.assertEqual(sum('fat32_refuses' in c[1] for c in mac.calls if '--exact' in c), expected)
+
+    def test_failed_size_guard_blocks_detach_and_removal(self):
+        mac = FakeMac('fat32')
+        mac.fail_test = 'fat32_refuses'
+        with self.assertRaises(disk.StageStopped) as stopped:
+            self.go(mac)
+        self.assertEqual((stopped.exception.stage, mac.count('detach')), ('size guard', 0))
+        self.assertTrue(os.path.exists(mac.image))
 
     def test_approval_for_another_filesystem_does_nothing(self):
         mac = FakeMac('exfat')
