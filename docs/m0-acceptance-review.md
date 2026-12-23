@@ -2,6 +2,16 @@
 
 Recommendation: **ACCEPT M0 under the final scoped acceptance criteria**. This is an evidence review, not a transfer authorization or a claim that unknown optional capabilities are unsupported. The current v3 `inspection_complete` means the defined read-only checks completed; it is not an atomic snapshot and `transfer_readiness` remains `not_assessed`.
 
+**Status on 2026-12-23: M0 stays open.** The scoped acceptance below still stands for the read-only checks. The owner decided to keep the remaining work open until the end of M4 or the start of M5, close to the macOS beta, and to test and improve then. It does not block M2.
+
+Still open:
+
+- Copy timings against Finder, `ditto`, `rsync` and `rclone`, using the same files and stating what each tool verifies. No tool has been waived. `rclone` is not installed on the test Mac, and automated Finder timing needs permission to control Finder.
+- Whether the `inspect` JSON report meets the roadmap's "CLI job manifest", or a separate format is needed.
+- The read-only, permission, nested-mount and NTFS cases marked BLOCKED or LIMITED below.
+
+Until the timings exist, no claim of being faster than another tool is allowed.
+
 | M0 requirement | State | Evidence and remaining work |
 |---|---|---|
 | Versioned, redacted read-only CLI reports | VERIFIED | v3 CLI tests and real APFS, exFAT and FAT32 results; default paths redacted. |
@@ -17,7 +27,7 @@ Recommendation: **ACCEPT M0 under the final scoped acceptance criteria**. This i
 | Additional read-only, permission and lifecycle matrix | BLOCKED | APFS read-only/reattach tested; equivalent exFAT/FAT32, live identity-change cases and nested mounts are not verified. They require separately approved disposable-volume operations or suitable environment. |
 | NTFS macOS writable integration | BLOCKED | No supported writable NTFS environment was established. No driver or elevated configuration is assumed. |
 | Sequential copy, transactional staging and verified transfer | DEFERRED | M1 and later. No source deletion or move support is authorized by this review. |
-| Finder/ditto/rsync/rclone copy baseline timings | DEFERRED | The roadmap lists baseline timings in M0, but the requested M0 acceptance scope explicitly defers copy benchmarks until copying exists. Scanner timings are not a replacement or comparison claim. |
+| Finder/ditto/rsync/rclone copy baseline timings | OPEN until M4 ends or M5 starts | The roadmap lists baseline timings in M0, but the requested M0 acceptance scope explicitly defers copy benchmarks until copying exists. Scanner timings are not a replacement or comparison claim. |
 | File-level adaptive workers, journal, GUI and explorer integrations | DEFERRED | Roadmap M2 and later; outside this milestone. |
 
 ## Decision basis

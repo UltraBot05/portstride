@@ -38,6 +38,6 @@ It never overwrites, moves or deletes your files. Ctrl-C stops it and removes th
 - Names must be valid Unicode without control or text-direction characters. Destinations other than APFS also refuse names that Windows cannot use, such as `what?.txt`. One such name refuses the whole selection.
 - Two selected names that differ only in how an accent is encoded are found at the second file, not in the first check. Nothing is overwritten.
 - One selection can hold 100,000 items and 64 nested folders. Folders on another volume must be selected separately.
-- A flush does not guarantee that data survives a power cut. An interrupted copy cannot be resumed. If Portstride is force-quit, a `.portstride-…` temporary file stays in the destination; you can delete it.
+- Each file is flushed to the drive, but a flush does not guarantee that data survives a power cut. An interrupted copy cannot be resumed. If Portstride is force-quit, a `.portstride-…` temporary file stays in the destination; you can delete it.
 - After an incomplete folder copy, a repeat is refused because the folder now exists. Remove the partial copy yourself or choose another destination.
 - iCloud files that are not downloaded are untested.

@@ -8,7 +8,7 @@ Portstride is a file-transfer app in development for macOS, with Windows planned
 
 | Milestone | State |
 | --- | --- |
-| M0 Research and harness | Accepted; comparison timings against Finder, ditto, rsync and rclone are deferred |
+| M0 Research and harness | [Open](docs/m0-acceptance-review.md): read-only checks accepted; timings against Finder, ditto, rsync and rclone wait until near the macOS beta |
 | M1 Safe copy MVP | [Reviewed](docs/m1-acceptance-review.md); awaiting the owner's acceptance |
 | M2 Adaptive file-level concurrency | Not started |
 | M3 Reliability, journaling and metadata | Not started |

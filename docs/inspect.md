@@ -34,7 +34,7 @@ The macOS mount probe opens the destination without following its final symlink 
 - Scan and destination failures yield partial counts and findings. If the opened destination is encountered while scanning a source, traversal stops at that directory and reports a blocker. Concurrent renames and aliases can still defeat relationship checks. Exact identity and snapshot validation remain future work.
 - Logical free-space comparisons are warnings because no sparse-copy or metadata policy has been selected. A detected single-file limit and a confirmed read-only mount are blockers.
 - The example diagnosis suggests opening a system tool, but this milestone only provides instructions. Move verification policy, conflict policy, and transfer semantics remain open design decisions.
-- The roadmap's complete benchmark harness, transfer baseline timings and physical filesystem matrix remain incomplete. No removable volume was modified or tested.
+- The roadmap's complete benchmark harness, transfer baseline timings and physical filesystem matrix remain incomplete, and are [planned for the end of M4 or start of M5](m0-acceptance-review.md). No removable volume was modified or tested.
 
 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` for verification.
 

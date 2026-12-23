@@ -1,5 +1,7 @@
 # Filesystem coverage
 
+This page covers the read-only M0 checks, so "no copy" below refers to those runs only. Copy results are in the [M1.3 plan](m1-3-validation-plan.md).
+
 The [machine-readable matrix](filesystem-coverage.json) records the current preflight test evidence. Synthetic capability tests are not filesystem integration tests.
 
 | Filesystem | Disposable directory | Disposable volume | Simulated behavior |
