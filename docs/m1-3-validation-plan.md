@@ -1,6 +1,6 @@
 # M1.3 real-volume validation plan
 
-Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT, FAT32 and the acceptance criteria remain open.
+Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). The [exFAT probe](#exfat-probe-results) found that the current copy engine cannot commit files there. exFAT, FAT32 and the acceptance criteria remain open.
 
 ## Prerequisites and lifecycle
 
@@ -251,6 +251,23 @@ The metadata observation matched the first image: file bytes were copied, while 
 
 The probe writes a few small files in one new folder on the image and records: file and folder permissions, whether a file's identity changes on first write or on rename, whether exclusive rename works and refuses to overwrite, and whether macOS adds `._` files for plain files or after setting an extended attribute. Unsupported behavior is a recorded result, so the run still detaches and removes the image. An unexpected error stops it as before.
 
-The probe uses its own system calls, not the copy engine, so a compatible result does not prove that copies work. It has run only on the host's APFS temporary storage and simulated lifecycles so far.
+The probe uses its own system calls, not the copy engine, so a compatible result does not prove that copies work. Its first real run is recorded below.
 
 Normal detach now accepts the mount identity recorded at attachment when no copy batch ran, and requires every recorded identity to agree. A missing or different identity still blocks detach.
+
+## exFAT probe results
+
+On 2026-12-23, under its own owner approval, the probe completed once on a disposable 6 GiB exFAT image on macOS 27.3 (26C62), arm64, at revision `caf14d746394198a3ae646c60e8b34e1a455b8db`. The mount reported `exfat` through FSKit. Detach and image removal were verified, and all 42 archived records matched their digests.
+
+| Behavior | Observed | Effect on the current copy engine |
+| --- | --- | --- |
+| Private modes | Files and folders reported 0700 and owned by the user | Compatible |
+| Identity on first write | An empty file reported inode 18446744073709551612, then 8 after its first write | The staging check compares identity from before the write, so it would stop with "stage changed" and leave the staging file |
+| Exclusive rename to a free name | `ENOTSUP` | The no-replace commit cannot succeed |
+| Exclusive rename onto an existing name | `EEXIST`, destination unchanged | Safe, but the row above still blocks every commit |
+| `._` files | Created beside every probe file, before any extended attribute was set by the probe | The planner rejects these names in a source tree |
+| Identity on rename | Not observed, because the rename was unsupported | Unknown |
+
+The effects are read from the source, not observed: no copy test ran on exFAT. They mean copying a nonempty file to such a volume would fail without replacing anything. FAT32 has not been probed.
+
+**Open decision:** exFAT needs a commit method that does not depend on exclusive rename. Until the owner chooses one, the engine must keep failing rather than fall back to a rename that could replace a file.
