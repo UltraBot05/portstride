@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Run one complete M1.3 lifecycle on one new disposable image, under one approval.
+
+Order: create, attach, four fixture batches, independent byte audit, normal
+detach, image removal. Every stage uses the existing identity-checked helper.
+Any failure stops the run at once: nothing is retried, detached or removed
+afterwards, and the image and evidence stay in place for review. Recovery detach
+needs its own approval. Relies on trusted ancestors and no concurrent writers.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+import m13_attach as attach
+import m13_evidence as evidence
+import m13_fixture_bridge as bridge
+import m13_image_create as creation
+
+BATCHES = ('first', 'next', 'benchmark', 'metadata')
+# Fixed by the reviewed Rust tests: 3 + 203 + 436 + 1 equal pairs, and the two
+# deliberate conflicts whose destinations must keep their original bytes.
+EXPECTED_MATCHED = 643
+EXPECTED_CONFLICTS = [(hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest())
+                      for a, b in ((b'b', b'keep'), (b'source', b'sentinel'))]
+
+
+# The benchmark batch needs the creation reserve again after 6 GiB is allocated.
+MIN_START_FREE = creation.MIN_FREE + 6 * 1024**3
+
+
+class StageStopped(RuntimeError):
+    def __init__(self, stage, root):
+        state = ('image state is uncertain, check it before anything else' if stage in ('detach', 'remove')
+                 else 'any image and evidence retained')
+        super().__init__(f'stopped at {stage}; {state}; no retry')
+        self.stage, self.root = stage, root
+
+
+def host_free():
+    space = os.statvfs('/private/tmp')
+    return space.f_bavail * space.f_frsize
+
+
+def make_parent(**kwargs):
+    return tempfile.mkdtemp(**kwargs)
+
+
+def run_script(module, args, sink):
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), module + '.py')
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    return subprocess.run([sys.executable, script, *args], stdout=sink, env=env, check=False).returncode
+
+
+def file_digest(path):
+    fd = os.open(path, bridge.FILE)
+    try:
+        return bridge.digest_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def audit_copies(parents):
+    """Hash every source/destination pair independently of the Rust code."""
+    matched, sidecars, different = 0, 0, []
+    def fail(error):
+        raise error
+    # Only fixture folders this run recorded; system folders are not ours to read.
+    for folder, directories, files in (entry for parent in parents for entry in os.walk(parent, onerror=fail)):
+        if 'destination' in directories and 'source' in directories:
+            top = os.path.join(folder, 'destination')
+            outputs = [os.path.relpath(os.path.join(d, f), top) for d, _, names in os.walk(top, onerror=fail) for f in names]
+            pairs = [(os.path.join(folder, 'source', rel), os.path.join(top, rel)) for rel in outputs]
+            directories.clear()
+        elif 'destination' in files and 'source' in files:
+            pairs = [(os.path.join(folder, 'source'), os.path.join(folder, 'destination'))]
+        else:
+            continue
+        for source, destination in pairs:
+            # Missing sources raise here: every output must still have its source.
+            digests = file_digest(source), file_digest(destination)
+            if digests[0] != digests[1]:
+                different.append(digests)
+            elif os.path.basename(destination).startswith('._'):
+                sidecars += 1  # AppleDouble files macOS creates on FAT-family volumes
+            else:
+                matched += 1
+    return {'matched': matched, 'appledouble_matched': sidecars, 'expected_conflicts': len(different),
+            'passed': matched == EXPECTED_MATCHED and sorted(different) == sorted(EXPECTED_CONFLICTS)}
+
+
+def new_output(archive, name):
+    return os.open(os.path.join(archive, name), os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+
+
+def scripted_stage(module, args, archive, output):
+    sink = new_output(archive, output)
+    try:
+        if run_script(module, args, sink):
+            raise RuntimeError(module + ' stopped or uncertain')
+        os.fsync(sink)
+        return bridge.digest_fd(sink)
+    finally:
+        os.close(sink)
+
+
+def run_disk(filesystem, binary, digest, revision, approved_filesystem):
+    if filesystem not in creation.FILESYSTEMS or approved_filesystem != filesystem:
+        raise PermissionError('approval must name this exact filesystem')
+    root = None
+    stage = 'pins'
+    try:
+        # Fail on stale pins before any image exists.
+        if file_digest(binary) != digest:
+            raise ValueError('test binary digest differs from reviewed digest')
+        bridge.verify_revision(revision)
+        if host_free() < MIN_START_FREE:
+            raise ValueError('insufficient host free space for the whole run')
+        stage = 'create'
+        parent = make_parent(prefix='portstride-m13-parent-', dir='/private/tmp')
+        root = parent
+        root = creation.create(parent, filesystem=filesystem)
+        archive = attach.archive_path(root)
+        print('run:', root, flush=True)
+        stage = 'attach'
+        attach.attach(root)
+        for batch in BATCHES:
+            stage = 'tests:' + batch
+            print(stage, flush=True)
+            bridge.run(root, binary, True, digest, revision, batch, digest, revision, filesystem, digest, revision)
+        stage = 'audit'
+        with open(root + '/manifest.jsonl', encoding='utf-8') as f:
+            names = [r['name'] for r in map(json.loads, f) if r['state'] == 'fixture_parent_created']
+        audit = audit_copies([creation.mount_path(root, filesystem) + '/' + name for name in names])
+        evidence.checkpoint(archive, 'operation-450.json', evidence.store_command(
+            archive, 'operation-450.json', ['observation', 'independent_byte_audit'],
+            0 if audit['passed'] else 1, json.dumps(audit, sort_keys=True).encode(), b''))
+        print('audit:', audit, flush=True)
+        if not audit['passed']:
+            raise ValueError('independent byte audit failed')
+        stage = 'detach'
+        manifest = file_digest(root + '/manifest.jsonl')
+        common = ['--manifest-sha256', manifest, '--filesystem', filesystem]
+        detached = scripted_stage('m13_terminal_detach', [root, *common, '--approved-detach'], archive, 'detach-output.jsonl')
+        stage = 'remove'
+        scripted_stage('m13_terminal_remove', [root, archive + '/detach-output.jsonl', *common,
+                       '--detach-evidence-sha256', detached, '--approved-remove'], archive, 'removal-output.jsonl')
+        return archive
+    except Exception as error:
+        raise StageStopped(stage, root) from error
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('filesystem', choices=tuple(creation.FILESYSTEMS))
+    parser.add_argument('test_binary')
+    parser.add_argument('--reviewed-sha256', required=True)
+    parser.add_argument('--reviewed-revision', required=True)
+    parser.add_argument('--approved-disk', required=True, metavar='FILESYSTEM',
+                        help='repeat the filesystem the owner approved for this one run')
+    args = parser.parse_args()
+    try:
+        print('complete; evidence:', run_disk(args.filesystem, args.test_binary, args.reviewed_sha256,
+                                              args.reviewed_revision, args.approved_disk))
+    except StageStopped as stopped:
+        print(f'{stopped}\ncause: {stopped.__cause__!r}\nrun: {stopped.root}', file=sys.stderr)
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()
