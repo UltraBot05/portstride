@@ -2,7 +2,8 @@
 """Run one complete M1.3 lifecycle on one new disposable image, under one approval.
 
 Order: create, attach, four fixture batches, independent byte audit, normal
-detach, image removal. Every stage uses the existing identity-checked helper.
+detach, image removal. With --probe, a small compatibility probe replaces the
+batches and audit, and needs its own approval. Every stage uses the existing identity-checked helper.
 Any failure stops the run at once: nothing is retried, detached or removed
 afterwards, and the image and evidence stay in place for review. Recovery detach
 needs its own approval. Relies on trusted ancestors and no concurrent writers.
@@ -19,6 +20,7 @@ import m13_attach as attach
 import m13_evidence as evidence
 import m13_fixture_bridge as bridge
 import m13_image_create as creation
+import m13_probe
 
 BATCHES = ('first', 'next', 'benchmark', 'metadata')
 # Fixed by the reviewed Rust tests: 3 + 203 + 436 + 1 equal pairs, and the two
@@ -107,14 +109,19 @@ def scripted_stage(module, args, archive, output):
         os.close(sink)
 
 
-def run_disk(filesystem, binary, digest, revision, approved_filesystem):
-    if filesystem not in creation.FILESYSTEMS or approved_filesystem != filesystem:
-        raise PermissionError('approval must name this exact filesystem')
+def store_observation(archive, label, value, exit_code=0):
+    evidence.checkpoint(archive, 'operation-450.json', evidence.store_command(
+        archive, 'operation-450.json', ['observation', label], exit_code, json.dumps(value, sort_keys=True).encode(), b''))
+
+
+def run_disk(filesystem, binary, digest, revision, approved, probe=False):
+    if filesystem not in creation.FILESYSTEMS or approved != filesystem + ('-probe' if probe else ''):
+        raise PermissionError('approval must name this exact filesystem and kind of run')
     root = None
     stage = 'pins'
     try:
         # Fail on stale pins before any image exists.
-        if file_digest(binary) != digest:
+        if not probe and file_digest(binary) != digest:
             raise ValueError('test binary digest differs from reviewed digest')
         bridge.verify_revision(revision)
         if host_free() < MIN_START_FREE:
@@ -127,20 +134,25 @@ def run_disk(filesystem, binary, digest, revision, approved_filesystem):
         print('run:', root, flush=True)
         stage = 'attach'
         attach.attach(root)
-        for batch in BATCHES:
+        mount = creation.mount_path(root, filesystem)
+        if probe:
+            stage = 'probe'
+            result = m13_probe.probe(mount)
+            store_observation(archive, 'filesystem_compatibility_probe', result)
+            print('probe:', json.dumps(result, sort_keys=True), flush=True)
+        for batch in () if probe else BATCHES:
             stage = 'tests:' + batch
             print(stage, flush=True)
             bridge.run(root, binary, True, digest, revision, batch, digest, revision, filesystem, digest, revision)
-        stage = 'audit'
-        with open(root + '/manifest.jsonl', encoding='utf-8') as f:
-            names = [r['name'] for r in map(json.loads, f) if r['state'] == 'fixture_parent_created']
-        audit = audit_copies([creation.mount_path(root, filesystem) + '/' + name for name in names])
-        evidence.checkpoint(archive, 'operation-450.json', evidence.store_command(
-            archive, 'operation-450.json', ['observation', 'independent_byte_audit'],
-            0 if audit['passed'] else 1, json.dumps(audit, sort_keys=True).encode(), b''))
-        print('audit:', audit, flush=True)
-        if not audit['passed']:
-            raise ValueError('independent byte audit failed')
+        if not probe:
+            stage = 'audit'
+            with open(root + '/manifest.jsonl', encoding='utf-8') as f:
+                names = [r['name'] for r in map(json.loads, f) if r['state'] == 'fixture_parent_created']
+            audit = audit_copies([mount + '/' + name for name in names])
+            store_observation(archive, 'independent_byte_audit', audit, 0 if audit['passed'] else 1)
+            print('audit:', audit, flush=True)
+            if not audit['passed']:
+                raise ValueError('independent byte audit failed')
         stage = 'detach'
         manifest = file_digest(root + '/manifest.jsonl')
         common = ['--manifest-sha256', manifest, '--filesystem', filesystem]
@@ -156,15 +168,18 @@ def run_disk(filesystem, binary, digest, revision, approved_filesystem):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('filesystem', choices=tuple(creation.FILESYSTEMS))
-    parser.add_argument('test_binary')
-    parser.add_argument('--reviewed-sha256', required=True)
+    parser.add_argument('test_binary', nargs='?')
+    parser.add_argument('--reviewed-sha256')
+    parser.add_argument('--probe', action='store_true', help='run only the compatibility probe')
     parser.add_argument('--reviewed-revision', required=True)
-    parser.add_argument('--approved-disk', required=True, metavar='FILESYSTEM',
-                        help='repeat the filesystem the owner approved for this one run')
+    parser.add_argument('--approved-disk', required=True, metavar='APPROVAL',
+                        help='the filesystem the owner approved for this one run, or FILESYSTEM-probe')
     args = parser.parse_args()
+    if not args.probe and not (args.test_binary and args.reviewed_sha256):
+        parser.error('a full run needs the test binary and its reviewed digest')
     try:
         print('complete; evidence:', run_disk(args.filesystem, args.test_binary, args.reviewed_sha256,
-                                              args.reviewed_revision, args.approved_disk))
+                                              args.reviewed_revision, args.approved_disk, args.probe))
     except StageStopped as stopped:
         print(f'{stopped}\ncause: {stopped.__cause__!r}\nrun: {stopped.root}', file=sys.stderr)
         raise SystemExit(1)

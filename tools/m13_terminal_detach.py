@@ -299,6 +299,16 @@ def open_bound(parent_fd,name,flags,expected):
     return fd
 
 
+def recorded_mount_identity(attachment_record, setups):
+    # Attachment records it; every later fixture batch must agree.
+    found = [x['mount'] for x in setups]
+    if attachment_record.get('mount_identity') is not None:
+        found.append(attachment_record['mount_identity'])
+    if not found or any(x != found[0] for x in found):
+        raise ValueError('mount identity missing or inconsistent')
+    return found[0]
+
+
 def preflight(root, expected_digest, recovery=False, filesystem='apfs'):
     volume = creation.volume_name(filesystem)
     parent,name=os.path.split(root)
@@ -330,8 +340,10 @@ def preflight(root, expected_digest, recovery=False, filesystem='apfs'):
                 mount=creation.mount_path(root,filesystem)
                 if not recovery and records[4].get('mount')!=mount:raise ValueError('mount differs from manifest')
                 setups=[x for x in records if x.get('state')=='fixture_setup_started' and x.get('mount')]
-                if not recovery and (not setups or any(x['mount'] != setups[0]['mount'] for x in setups)):raise ValueError('mount identity missing or inconsistent')
-                expected_mount = setups[0]['mount'] if setups else records[4].get('mount_identity') if not recovery else None
+                if recovery:
+                    expected_mount = setups[0]['mount'] if setups else None
+                else:
+                    expected_mount = recorded_mount_identity(records[4], setups)
                 mount_fd=os.open(volume,DIR,dir_fd=mounts_fd) if recovery and expected_mount is None else open_bound(mounts_fd,volume,DIR,expected_mount)
                 try:
                     validate_evidence_sink()

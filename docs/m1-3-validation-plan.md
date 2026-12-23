@@ -1,6 +1,6 @@
 # M1.3 real-volume validation plan
 
-Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The full filesystem matrix and acceptance criteria remain open.
+Status: the first case-insensitive APFS image was detached and its backing file removed after separate approvals. Its temporary raw manifest and removal records are no longer available. Six approved tests passed in two batches, and an independent read-only check compared 206 source and destination pairs by bytes and SHA-256. A bounded benchmark test also passed on the image. M0's volume observations are not copy evidence. The case-sensitive APFS run also passed on 2026-12-23; see [its results](#case-sensitive-apfs-results). exFAT, FAT32 and the acceptance criteria remain open.
 
 ## Prerequisites and lifecycle
 
@@ -227,3 +227,30 @@ The earlier mocked tests replaced the connections between helpers and missed thr
 One independent read-only review on 2026-12-23 found no path that detaches, unlinks or writes outside the run's own image under the trusted-directory assumptions, and no failure path that continues to detach or removal. Its findings about the audit reading system folders, late free-space failure and a misleading stop message were fixed. The simulated lifecycle does not cover the real child-process launch, the evidence-on-image check, real case-behavior probes or real image size.
 
 exFAT and FAT32 runs are on hold. The review identified four likely incompatibilities with the current Rust tests, none yet observed on a real disk: AppleDouble `._` names that the planner rejects, synthesized file permissions, missing no-replace rename support, and file identity changing on first write. Probe these on a real volume and decide the expected outcome before running the full batches there.
+
+## Case-sensitive APFS results
+
+On 2026-12-23, under one owner approval, `tools/m13_disk_run.py` completed the whole lifecycle once on macOS 27.3 (26C62), arm64. It used revision `ba8b82ada2375caeb04baae86089d83853df4c2a` and the test binary with SHA-256 `a33e2e90191e3c4ca1610d21289c77b52208e114a5eaced5588cb632d10453d5`. The Rust source was unchanged since that binary was built.
+
+All eight fixture tests passed. The mount reported APFS and the descriptor probe returned case-sensitive in every check. Before detach, the runner's own hashing found 643 equal source and destination pairs and exactly the two deliberate conflicts, whose destinations kept their original bytes. Detach and image removal were verified. A separate check afterwards found all 180 archived records matching their digests, no nonzero command exit, no attached image, and the image file absent. The raw records are retained in the private evidence run; the run directory keeps its manifest and an empty mount folder.
+
+Benchmark times are nanoseconds from a debug build with uncontrolled cache state, and exclude the warm-up. They include planning, staging sync, readback and commit. They are not release-performance or cold-cache results.
+
+| Workload | Files | Bytes per run | Min / median / max |
+| --- | ---: | ---: | --- |
+| Small | 100 | 3,200 | 4,255,439,083 / 4,264,968,875 / 4,348,434,708 |
+| Nested | 3 | 4,224 | 146,227,000 / 147,430,041 / 152,454,250 |
+| Mixed | 5 | 1,118,242 | 269,162,000 / 270,525,167 / 271,111,875 |
+| Sequential | 1 | 4,194,304 | 310,314,500 / 311,142,917 / 312,349,416 |
+
+The metadata observation matched the first image: file bytes were copied, while mode, modification time, extended attribute, ACL entry and sparse allocation were not preserved. The bytes-only profile is unchanged. This run does not establish behavior after power loss or disconnect, and it does not test case-variant filenames in one directory.
+
+## FAT-family compatibility probe
+
+`tools/m13_disk_run.py <filesystem> --probe` runs the same single-image lifecycle but replaces the copy tests and audit with `tools/m13_probe.py`. It needs its own approval, named `<filesystem>-probe`; approval for a full run does not cover it, or the reverse.
+
+The probe writes a few small files in one new folder on the image and records: file and folder permissions, whether a file's identity changes on first write or on rename, whether exclusive rename works and refuses to overwrite, and whether macOS adds `._` files for plain files or after setting an extended attribute. Unsupported behavior is a recorded result, so the run still detaches and removes the image. An unexpected error stops it as before.
+
+The probe uses its own system calls, not the copy engine, so a compatible result does not prove that copies work. It has run only on the host's APFS temporary storage and simulated lifecycles so far.
+
+Normal detach now accepts the mount identity recorded at attachment when no copy batch ran, and requires every recorded identity to agree. A missing or different identity still blocks detach.

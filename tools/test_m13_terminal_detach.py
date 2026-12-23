@@ -231,6 +231,17 @@ class ArchiveNumberTests(unittest.TestCase):
                              ['operation-500.json', 'operation-501.json'])
 
 
+class RecordedMountIdentityTests(unittest.TestCase):
+    def test_attachment_and_batches_must_agree(self):
+        from m13_terminal_detach import recorded_mount_identity as identity
+        self.assertEqual(identity({'mount_identity': [7, 2]}, []), [7, 2])
+        self.assertEqual(identity({'mount_identity': [7, 2]}, [{'mount': [7, 2]}]), [7, 2])
+        self.assertEqual(identity({}, [{'mount': [7, 2]}]), [7, 2])
+        for record, setups in (({}, []), ({'mount_identity': [7, 2]}, [{'mount': [7, 3]}]),
+                               ({}, [{'mount': [7, 2]}, {'mount': [8, 2]}])):
+            with self.assertRaises(ValueError): identity(record, setups)
+
+
 class FatTopologyTests(unittest.TestCase):
     def setUp(self):
         self.path = '/fixture/image.dmg'; self.mount = '/fixture/mounts/PSM13'
