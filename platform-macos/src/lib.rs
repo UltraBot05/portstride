@@ -124,6 +124,8 @@ mod tests {
 mod copy_transaction;
 
 #[cfg(target_os = "macos")]
+mod acl;
+#[cfg(target_os = "macos")]
 pub mod copy;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]

@@ -499,12 +499,11 @@ pub(super) fn copy_with_hook(
     if !destination_access_allowed(capabilities.writable, capabilities.mount_read_only) {
         return Err(io::Error::other("destination is not writable").into());
     }
-    let volume = fs::fstatvfs(request.authorization.dir)?;
-    let available = volume
-        .f_bavail
-        .checked_mul(volume.f_frsize)
-        .filter(|_| volume.f_frsize != 0);
-    check_limits(initial.len(), available, capabilities.max_file_bytes)?;
+    check_limits(
+        initial.len(),
+        capabilities.available_bytes,
+        capabilities.max_file_bytes,
+    )?;
     check_cancel(cancel)?;
     check_fixture(&request.authorization)?;
     let mut stage = File::from(fs::openat(
@@ -517,6 +516,7 @@ pub(super) fn copy_with_hook(
     let mut reservation = Reservation::None;
     let mut progress = Progress::default();
     let result: io::Result<Completed> = (|| {
+        crate::acl::clear(&stage)?;
         hook("stage_created", &stage)?;
         let mut buffer = vec![0u8; request.buffer_size];
         let mut source_hash = Sha256::new();
@@ -525,6 +525,10 @@ pub(super) fn copy_with_hook(
             let count = read_chunk(&mut source, &mut buffer, cancel)?;
             if count == 0 {
                 break;
+            }
+            // A source that keeps growing must not fill the destination.
+            if progress.written.saturating_add(count as u64) > initial.len() {
+                return Err(io::Error::other("source changed"));
             }
             source_hash.update(&buffer[..count]);
             check_cancel(cancel)?;

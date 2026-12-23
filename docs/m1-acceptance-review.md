@@ -34,13 +34,13 @@ Reviewed on 2026-12-23 against the specifications, the [executor contract](m1-ex
 
 The change to `._` files was made after the exFAT command run and has been tested only on APFS, with a file made for the test. If macOS writes a different format on exFAT, such files are listed as before.
 
-An independent reviewer examined the copy command before the disk runs. The changes above were reviewed only by their author.
+An independent reviewer examined the copy command before the disk runs. Three [security reviews](m1-security-review.md) followed on the same day. Their findings were fixed or recorded; the fixes were tested but not independently reviewed, and have not run on exFAT or FAT32.
 
 ## Known limits
 
 - Physical drives, unplugging, power loss, network volumes and NTFS are untested. The command has not run on FAT32.
 - A destination whose top folder is writable by a group or others is refused. Some physical drives may be set up this way.
-- ACLs on the destination are not examined, and ownership means little on volumes that ignore it.
+- An ACL that lets others change the destination folder is not detected, and ownership means little on volumes that ignore it.
 - Names that differ only in accent encoding are found during the copy, not before it.
 - Resume, retry, conflict choices, journaling and moves belong to M3 or later.
 

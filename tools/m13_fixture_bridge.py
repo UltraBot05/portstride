@@ -148,6 +148,9 @@ def require_digest(fd, expected):
         raise ValueError('test binary digest differs from reviewed digest')
 
 
+SOURCES = ('tools', 'engine', 'platform-macos', 'cli', 'test-support', 'Cargo.toml', 'Cargo.lock')
+
+
 def verify_revision(expected, archive=None):
     if not re.fullmatch(r'[0-9a-f]{40}', expected or ''):
         raise ValueError('reviewed revision must be a full commit hash')
@@ -157,6 +160,11 @@ def verify_revision(expected, archive=None):
     result = archive.command(['/usr/bin/git', '-C', REPO, 'diff', '--quiet', 'HEAD', '--']) if archive else subprocess.run(['/usr/bin/git', '-C', REPO, 'diff', '--quiet', 'HEAD', '--'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     if result.returncode:
         raise ValueError('tracked source differs from reviewed revision')
+    # An untracked module such as tools/json.py would run without having been reviewed.
+    status = ['/usr/bin/git', '-C', REPO, 'status', '--porcelain', '--untracked-files=all', '--', *SOURCES]
+    result = archive.command(status) if archive else subprocess.run(status, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if result.returncode or result.stdout.strip():
+        raise ValueError('source folders hold files outside the reviewed revision')
 
 
 def verify_test_names(binary, tests=TESTS, archive=None):

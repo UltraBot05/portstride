@@ -19,3 +19,10 @@
 Adaptive_Transfer_Project_Spec_2026-11-20.zip
 /ignore/
 /temp/
+__pycache__/
+*.pyc
+*.dmg
+*.sparseimage
+.claude/
+id_rsa*
+id_ed25519*

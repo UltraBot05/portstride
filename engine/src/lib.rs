@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -230,8 +231,17 @@ pub enum PathDisplay {
 pub fn inspect_with_paths(
     sources: &[PathBuf],
     destination: &Path,
+    capabilities: Capabilities,
+    display: PathDisplay,
+) -> Report {
+    inspect_within(sources, destination, capabilities, display, SCAN_BUDGET)
+}
+fn inspect_within(
+    sources: &[PathBuf],
+    destination: &Path,
     mut capabilities: Capabilities,
     display: PathDisplay,
+    budget: usize,
 ) -> Report {
     #[cfg(unix)]
     let opened_destination = anchored::open_directory(destination)
@@ -275,6 +285,8 @@ pub fn inspect_with_paths(
         #[cfg(unix)]
         active: std::collections::HashSet::new(),
         display,
+        budget,
+        exhausted: false,
         names: BTreeMap::new(),
     };
     #[cfg(unix)]
@@ -465,6 +477,32 @@ fn device_change_issue(parent_device: u64, child_device: u64, label: &str) -> Op
 #[cfg(all(test, unix))]
 mod device_tests {
     #[test]
+    fn a_scan_past_its_memory_budget_is_incomplete() {
+        let source = [std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))];
+        let scan = |budget| {
+            super::inspect_within(
+                &source,
+                &std::env::temp_dir(),
+                super::Capabilities::unknown(),
+                super::PathDisplay::Redacted,
+                budget,
+            )
+        };
+        let limited = scan(1000);
+        assert!(!limited.inventory.complete);
+        assert_eq!(limited.status, "incomplete");
+        let limits = |report: &super::Report| {
+            report
+                .issues
+                .iter()
+                .filter(|issue| issue.evidence.contains("Too many"))
+                .count()
+        };
+        assert_eq!(limits(&limited), 1);
+        assert_eq!(limits(&scan(super::SCAN_BUDGET)), 0);
+    }
+
+    #[test]
     fn simulated_unicode_and_non_utf8_names_are_not_folded() {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
         let a = PathBuf::from(OsString::from_vec(vec![0xff, b'A']));
@@ -504,7 +542,14 @@ struct Scanner<'a> {
     active: std::collections::HashSet<(u64, u64)>,
     names: BTreeMap<PathBuf, String>,
     display: PathDisplay,
+    /// Bytes the scan may still keep for names and findings. A hostile tree could
+    /// otherwise use gigabytes.
+    budget: usize,
+    exhausted: bool,
 }
+/// Estimated memory for one entry besides its names.
+const ENTRY_COST: usize = 256;
+const SCAN_BUDGET: usize = 256 * 1024 * 1024;
 #[cfg(unix)]
 impl Scanner<'_> {
     fn failure(&mut self, label: String, context: &str, error: std::io::Error) {
@@ -546,6 +591,21 @@ impl Scanner<'_> {
         label: String,
     ) {
         use rustix::fs::FileType;
+        if self.exhausted {
+            return;
+        }
+        // Names are kept for collision checks and may repeat in several findings.
+        let cost = ENTRY_COST + relative.as_os_str().len() + 3 * label.len();
+        let Some(left) = self.budget.checked_sub(cost) else {
+            self.exhausted = true;
+            self.failure(
+                "source".into(),
+                "Too many or too long names to inspect at once; select less",
+                std::io::Error::other("scan limit"),
+            );
+            return;
+        };
+        self.budget = left;
         let metadata = match anchored::stat_child(parent, name) {
             Ok(m) => m,
             Err(e) => {

@@ -8,9 +8,9 @@ Why Portstride is built the way it is: what was chosen, what was rejected, and w
 
 ## Summary
 
-Portstride is a macOS file copier with a Rust engine. It checks a copy before starting, copies each file to a temporary name, proves the bytes match, and only then gives the file its real name.
+Portstride is a macOS file copier with a Rust engine. It checks a copy before starting, copies each file to a temporary name, reads it back to compare the bytes, and only then gives the file its real name.
 
-The central rule: **a file under its real name must be complete and verified, and an existing file is never replaced.** Speed comes later, in M2, and must be measured without weakening that rule.
+The central rule: **a file under its real name must be complete and verified, and an existing file is never replaced.** exFAT and FAT32 have one narrow, documented exception ([D-050](#exfat-and-fat32)). Speed comes later, in M2, and must be measured without weakening that rule.
 
 | Milestone | What it adds | State |
 | --- | --- | --- |
@@ -32,7 +32,8 @@ The central rule: **a file under its real name must be complete and verified, an
 | 0600 and 0700 | Modes of new files and folders | Private to the user. Copying can never make a private file public. |
 | `mode & 0o022 == 0` | Destination rule | Refuses folders that a group or others can write to, because they could swap files during a copy. |
 | 255 | Longest name, in UTF-16 units | Measured in UTF-16 units because a 300-byte Japanese name was accepted by APFS but wrongly refused by a byte limit. |
-| 100,000 items, 64 levels | One selection in `copy` | Bounds memory and open folders. Chosen, not measured. |
+| 100,000 items, 64 levels, 2,000,000 path parts | One selection in `copy` | Bounds memory and open folders. Every item keeps its whole path, so the item limit alone was too loose. Chosen, not tuned. |
+| 256 MiB | Memory budget for names in `inspect` | A hostile folder used over 4 GB before. The replayed attack stopped at 149 MB. |
 | 10,000 items | Earlier test-only planner | The first, stricter bound. Still used by the engine tests. |
 | 256 levels | `inspect` folder depth | Stops runaway or cyclic trees. |
 | 100 ms | Progress refresh | Avoids spending time redrawing the terminal. |
@@ -48,7 +49,7 @@ D-001 to D-009 come from the [specification](../adaptive-transfer-spec/docs/11_S
 | ID | Decision | Why | Not chosen |
 | --- | --- | --- | --- |
 | D-001 | macOS first, Windows second | The owner uses an Apple silicon Mac | Both at once |
-| D-002 | One shared Rust engine | Copying, checking and scheduling rules are written once. Rust prevents most memory errors without a garbage collector | Separate Swift and C# engines |
+| D-002 | One shared Rust engine | The goal is to write copying, checking and scheduling rules once. Today only inspection is shared; planning and copying live in `platform-macos`. Rust prevents most memory errors without a garbage collector | Separate Swift and C# engines |
 | D-003 | Native interfaces: SwiftUI/AppKit, later WinUI 3 | Finder and Explorer integration needs native code | A cross-platform web interface |
 | D-004 | Test APFS, NTFS, exFAT and FAT32 | These are what people's drives use | Rejecting other filesystems outright; they get cautious fallbacks |
 | D-005 | Parallel files inside one job come before job queues | One large folder is the real use case | Running several jobs at once and calling it parallel |
@@ -57,7 +58,7 @@ D-001 to D-009 come from the [specification](../adaptive-transfer-spec/docs/11_S
 | D-008 | Use supported Finder and Explorer actions | Replacing paste is fragile and surprising | Taking over Cmd+V |
 | D-009 | Tests must pass before any source file is deleted | A bad move loses the only copy | Shipping move early |
 | D-010 | Three crates: `engine`, `platform-macos`, `cli` | Portable rules stay apart from system calls, so Windows can add its own adapter | One crate |
-| D-011 | Few dependencies: `rustix`, `libc`, `sha2`, `getrandom`, `serde` | Less to audit. Argument parsing and signal handling are small enough to write by hand | An argument parser, a signal library, an async runtime |
+| D-011 | Few dependencies: `rustix`, `libc`, `sha2`, `getrandom`, `serde`, `serde_json` | Less to audit. Argument parsing and signal handling are small enough to write by hand | An argument parser, a signal library, an async runtime |
 | D-012 | No async runtime | One file at a time needs none. M2 may only need a small thread pool | Tokio from the start |
 | D-013 | Unknown is a value, not a guess | `Option` and `uncertainty` fields say "could not tell". A guess of "supported" could lose data | Assuming abilities from the filesystem's name |
 | D-014 | The name is Portstride | Chosen by the owner; replaces provisional names in the specification | — |
@@ -100,7 +101,7 @@ M0 proves the program can understand a copy before it is allowed to write anythi
 | 4 | Create `.portstride-<random>` exclusively, private to the user | Partial files under the real name |
 | 5 | Copy in 1 MiB pieces, hashing the bytes as they are read | Unbounded memory |
 | 6 | Flush the temporary file with `sync_all`, which is `F_FULLFSYNC` on macOS | Errors that only appear when data is flushed |
-| 7 | Read the temporary file back and hash it again | Bytes damaged or lost on the way |
+| 7 | Read the temporary file back and hash it again | Bytes damaged or lost before they reach the system's file cache; faults on the drive may be missed |
 | 8 | Check that the source, destination and temporary file have not changed | Edits and swaps during the copy |
 | 9 | Rename to the real name, only if that name is free | Overwriting |
 | 10 | On failure, remove the temporary file only if it is provably ours | Deleting someone else's file |
@@ -111,7 +112,7 @@ M0 proves the program can understand a copy before it is allowed to write anythi
 | D-031 | Keep the temporary file in the destination folder | A rename works only within one volume | `/tmp`, which would need a second copy |
 | D-032 | Commit with `renameatx_np` and `RENAME_EXCL` | The system checks "is it free?" and renames in one step | Checking first, then renaming. Another program can create the file in between. |
 | D-033 | Refuse if the name exists | Replacing needs a policy, planned for M3 | Overwriting or renaming automatically |
-| D-034 | Read back and compare SHA-256 | A successful write call does not prove the stored bytes are right | Comparing only size and date |
+| D-034 | Read back and compare SHA-256 | Catches errors in copying. macOS may answer the read from memory, so it does not prove what the drive holds | Comparing only size and date |
 | D-035 | Flush with Rust's `sync_all`, and promise nothing about power loss | On macOS it calls `F_FULLFSYNC`, which asks the drive to empty its own cache. Plain `fsync` does not. The folder entry is not flushed separately, and no power-loss test exists | Claiming power-loss safety; plain `fsync`, which is much faster but weaker |
 | D-036 | Copy file contents only, with explicit consent | Metadata support differs by filesystem. Dropping it silently would be dishonest; doing it properly is M3 | Preserving some metadata and staying quiet about the rest |
 | D-037 | Compare device, inode, size, link count, `mtime` and `ctime` before and after | Detects most changes to the source during a copy | Claiming a snapshot. A careful same-size edit can still escape. |
@@ -145,7 +146,7 @@ This is weaker in two ways. Another program writing to that empty file at the la
 
 **D-051:** compare the open file and its name at the same moment, instead of comparing with an inode number remembered earlier.
 
-**D-052:** a `._` file is counted as accepted metadata loss only if its main file is beside it *and* it starts with the AppleDouble marker `00 05 16 07`. Any other `._` file is listed and makes the copy incomplete, because it might be real data. This replaced an earlier rule under which every exFAT folder copy was reported as incomplete. The change has not been run on exFAT.
+**D-052:** a `._` file is counted as accepted metadata loss only if its main file is beside it *and* its AppleDouble header is valid and accounts for the whole file. At first only the 4-byte marker `00 05 16 07` was checked, which could have hidden real data. Any other `._` file is listed and makes the copy incomplete, because it might be real data. This replaced an earlier rule under which every exFAT folder copy was reported as incomplete. The change has not been run on exFAT.
 
 **D-053:** the filesystem decides whether two names are the same, through exclusive creation. Portstride does not rewrite names.
 
@@ -179,6 +180,10 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 | D-076 | Reopen folders for each selection | Keeping them all open failed at about 85 selections with a 256-file limit. |
 | D-077 | Escape names when printing | A file name can contain control characters that alter the terminal. |
 | D-078 | On non-APFS drives, refuse names Windows cannot use | Those drives usually move between systems. |
+| D-088 | Remove inherited access rules (ACLs) from new files and folders | They add access on top of the mode, so mode 0600 alone did not keep a copy private. |
+| D-089 | Stop reading at the planned size | A growing file could otherwise fill the drive. |
+| D-090 | State that the downloaded-file mark is lost | It is a safety feature, so "extended attributes" was too vague. Preserving it is still open. |
+| D-091 | Print the real destination, unknown free space and use of the weaker commit | The user should know what was checked and what was not. |
 | D-079 | No JSON output yet | Its format should follow the needs of the app and of M2. |
 
 ## Testing and evidence
@@ -204,7 +209,7 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 | 200 mixed files, 151 MB | 1.501 s | 0.055 s |
 | One 1 GiB file | 3.536 s | 0.209 s |
 
-`cp` neither flushes nor verifies here, so this is context and not a fair race. Small files cost about 5 ms each. In a separate test of 4 KiB files, `F_FULLFSYNC` took about 3.5 ms and plain `fsync` 0.02 to 0.04 ms, so the flush is probably most of that cost. The copier itself has not been profiled. That is the first task of M2.
+`cp` neither flushes nor verifies here, so this is context and not a fair race. Small files cost about 5 ms each. In a separate test of 4 KiB files, `F_FULLFSYNC` took about 3.5 ms and plain `fsync` 0.02 to 0.04 ms (medians of 200 files, on 2026-12-23; the script was not kept). A reviewer measured 4.0 to 4.4 ms and 0.15 ms including creation and deletion. So the flush is probably most of that cost. The copier itself has not been profiled. That is the first task of M2.
 
 ## Things we said no to
 
@@ -233,6 +238,8 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 | The Ctrl-C test failed in the background | A test run in a different shell setup | The test was wrong: background jobs ignore Ctrl-C. |
 | The command was committed while that test was failing | Checking the output afterwards | Commit only after reading the results. |
 | The first exFAT command run stopped on `Résumé.txt` | The checking script | The script compared accents exactly. The copy was correct. |
+| Copies inherited access for other users | Security review | A file's mode is not its only permission. |
+| "100,000 items" did not bound memory | Security review | Limit what grows, not a stand-in for it. |
 | The design notes said `fsync`; the program uses `F_FULLFSYNC` | Checking this log against the compiled program | Know what a library call does on each platform. This one also explains most of the small-file cost. |
 | Normal disk detach always failed after one test batch | Simulating the whole sequence | Tests that replace every connection hide faults in the connections. |
 
@@ -243,7 +250,19 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 - Oldest supported macOS version, signing, and App Store or direct download.
 - License. The repository is public and has none.
 - Default number of parallel files in M2. The specification suggests starting at 4 within a range of 1 to 16; this must be measured.
-- Whether every file needs `F_FULLFSYNC`, or several files could share one flush. This trades safety for speed, so it needs the owner's decision and crash tests.
+- **Before M2: the flush policy.** Whether every file needs `F_FULLFSYNC`, or several could share one. A reviewer measured, per 4 KiB file on the internal drive:
+
+  | Workers | `F_FULLFSYNC` | `fsync` |
+  | ---: | ---: | ---: |
+  | 1 | 4.04–4.40 ms | 0.15 ms |
+  | 4 | 3.64 ms | 0.05–0.06 ms |
+  | 8 | 3.44–3.48 ms | 0.06 ms |
+  | 16 | 2.84–3.07 ms | 0.07 ms |
+
+  Full flushes barely run in parallel, so more workers alone would help small files little. Sharing a flush delays the final rename and leaves more temporary files after a crash, so it needs the owner's decision and crash tests.
+- **Before M2:** whether the read-back should bypass the system's file cache.
+- **Before M2:** what other workers do when one fails, and whether scheduling belongs in `engine` or `platform-macos`.
+- Whether to preserve the downloaded-file mark before M3.
 - Whether M0's "CLI job manifest" from the roadmap is met by the `inspect` JSON report or needs its own format.
 - Whether to offer a faster, less strict verification level.
 - Whether shared USB drive folders should be allowed with a warning.
@@ -251,7 +270,7 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 ## Interview questions
 
 **What does it do that `cp` does not?**
-It checks for problems first, never leaves a partial file under the real name, verifies what was stored, refuses to overwrite, and reports every item it did not copy. It is currently much slower.
+It checks for problems first, avoids leaving a partial file under the real name, compares hashes after copying, refuses to overwrite, and reports every item it did not copy. It is currently much slower.
 
 **Why not check whether the file exists and then rename?**
 Another program can create the file between the two calls. This is a time-of-check to time-of-use race. An exclusive rename makes the check and the rename one operation.
@@ -289,3 +308,4 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-23 | Command tested on exFAT and APFS images; M1 reviewed |
 | 2026-12-23 | This log started |
 | 2026-12-23 | M0 kept open until near the macOS beta; three security reviews requested before pushing M1 |
+| 2026-12-23 | [Security reviews](m1-security-review.md) done: nothing critical or high; medium findings fixed or stated |

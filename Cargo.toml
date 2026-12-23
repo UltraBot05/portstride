@@ -1,3 +1,7 @@
 [workspace]
 members = ["engine", "platform-macos", "cli"]
 resolver = "2"
+
+[profile.release]
+# Release builds must stop on arithmetic overflow, as tested debug builds do.
+overflow-checks = true

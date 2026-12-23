@@ -4,6 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     io,
     os::{fd::OwnedFd, unix::ffi::OsStrExt},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const MAX_ITEMS: usize = 10_000;
@@ -31,6 +32,8 @@ pub(super) enum PlanError {
     NameNotAllowed(Vec<OsString>),
     CrossesVolume(Vec<OsString>),
     NamesDifferByCase(Vec<OsString>),
+    PathTooLong(Vec<OsString>),
+    Cancelled,
     SelectedUnsupported(UnsupportedKind),
 }
 impl From<io::Error> for PlanError {
@@ -501,12 +504,13 @@ pub(super) fn plan_tree(
 }
 
 const MAX_SELECTION_ITEMS: usize = 100_000;
+const MAX_SELECTION_COMPONENTS: usize = 2_000_000;
 
 fn printable(name: &str) -> bool {
-    // Bidirectional controls can make a printed name misleading.
+    // Bidirectional controls and line separators can make a printed name misleading.
     !name.chars().any(|c| {
         c.is_control()
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(c, '\u{61c}' | '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     })
 }
 fn name_allowed(name: &OsStr, behavior: NameBehavior) -> bool {
@@ -542,25 +546,72 @@ pub(super) fn occupied(destination: &OwnedFd, name: &OsStr) -> io::Result<bool> 
     Ok(false)
 }
 
-/// Whether a planned regular file starts with the AppleDouble magic number. Any
-/// doubt answers no, which keeps the file listed as not copied.
-fn apple_double_header(directory: &OwnedFd, name: &OsStr, expected: &Stat) -> bool {
+/// Whether an AppleDouble header describes the whole file. Unexplained data could
+/// be a user's own, so it must not pass as metadata.
+fn apple_double_layout(header: &[u8], size: u64) -> bool {
+    let word = |at: usize| {
+        let bytes = header.get(at..at + 4)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    };
+    let Some(count) = header
+        .get(24..26)
+        .map(|b| usize::from(b[0]) << 8 | usize::from(b[1]))
+    else {
+        return false;
+    };
+    if word(0) != Some(0x0005_1607)
+        || word(4) != Some(0x0002_0000)
+        || !(1..=MAX_APPLE_DOUBLE_ENTRIES).contains(&count)
+    {
+        return false;
+    }
+    let mut described = 26 + 12 * count as u64;
+    for entry in 0..count {
+        let at = 26 + 12 * entry;
+        let (Some(id), Some(offset), Some(length)) = (word(at), word(at + 4), word(at + 8)) else {
+            return false;
+        };
+        let end = u64::from(offset) + u64::from(length);
+        // Entry 1 is a data fork, which would be file contents.
+        if !(2..=15).contains(&id) || end > size {
+            return false;
+        }
+        described = described.max(end);
+    }
+    size.saturating_sub(described) <= APPLE_DOUBLE_PADDING
+}
+const MAX_APPLE_DOUBLE_ENTRIES: usize = 15;
+const APPLE_DOUBLE_PADDING: u64 = 4096;
+
+/// Whether a planned regular file is AppleDouble metadata. Any doubt answers no,
+/// which keeps the file listed as not copied.
+fn is_apple_double(directory: &OwnedFd, name: &OsStr, expected: &Stat) -> bool {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let Ok(file) = fs::openat(directory, name, flags, Mode::empty()) else {
         return false;
     };
-    let mut magic = [0; 4];
+    let mut header = [0; 26 + 12 * MAX_APPLE_DOUBLE_ENTRIES];
     fs::fstat(&file).is_ok_and(|stat| identity(&stat) == identity(expected))
-        && rustix::io::read(&file, &mut magic) == Ok(4)
-        && magic == [0, 5, 0x16, 7]
+        && rustix::io::read(&file, &mut header).is_ok_and(|count| {
+            apple_double_layout(
+                &header[..count],
+                u64::try_from(expected.st_size).unwrap_or_default(),
+            )
+        })
 }
 
-struct SelectionPlanner {
+struct SelectionPlanner<'a> {
     behavior: NameBehavior,
+    /// Longest relative path that still fits below the destination.
+    max_path_bytes: usize,
+    /// Path components stored so far. Each item keeps its whole path, so this, and
+    /// not only the item count, bounds memory.
+    components: usize,
+    cancel: &'a AtomicBool,
     items: Vec<PlannedItem>,
     directories: BTreeSet<(u64, u64)>,
 }
-impl SelectionPlanner {
+impl SelectionPlanner<'_> {
     fn entry_error(path: &[OsString], phase: &'static str, error: io::Error) -> PlanError {
         PlanError::EntryIo {
             path: path.to_vec(),
@@ -576,6 +627,16 @@ impl SelectionPlanner {
     ) -> Result<(), PlanError> {
         if self.items.len() >= MAX_SELECTION_ITEMS || path.len() > MAX_DEPTH {
             return Err(PlanError::LimitExceeded);
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(PlanError::Cancelled);
+        }
+        self.components += path.len();
+        if self.components > MAX_SELECTION_COMPONENTS {
+            return Err(PlanError::LimitExceeded);
+        }
+        if path.iter().map(|part| part.len() + 1).sum::<usize>() > self.max_path_bytes {
+            return Err(PlanError::PathTooLong(path));
         }
         let name = path.last().ok_or(PlanError::UnsupportedName)?;
         let icon = path.len() > 1 && name.as_bytes() == b"Icon\r";
@@ -662,7 +723,7 @@ impl SelectionPlanner {
             if let Some(item) = self.items.get_mut(index)
                 && item.kind == ItemKind::Unsupported(UnsupportedKind::AppleDouble)
                 && has_main_file
-                && apple_double_header(directory, name, &item.stat)
+                && is_apple_double(directory, name, &item.stat)
             {
                 item.kind = ItemKind::Unsupported(UnsupportedKind::MetadataSidecar);
             }
@@ -679,6 +740,8 @@ pub(super) fn plan_selection(
     name: &OsStr,
     destination: &OwnedFd,
     behavior: NameBehavior,
+    max_path_bytes: usize,
+    cancel: &AtomicBool,
 ) -> Result<Plan, PlanError> {
     require_name_behavior(behavior)?;
     let source_root = fs::fstat(parent)?;
@@ -698,6 +761,9 @@ pub(super) fn plan_selection(
     }
     let mut planner = SelectionPlanner {
         behavior,
+        max_path_bytes,
+        components: 0,
+        cancel,
         items: Vec::new(),
         directories: BTreeSet::new(),
     };
@@ -737,6 +803,39 @@ mod tests {
             assert!(!name_allowed(OsStr::new(name), any), "{name:?}");
         }
         assert!(!name_allowed(OsStr::from_bytes(b"\xff"), any));
+        for name in ["\u{61c}x", "a\u{2028}b", "a\u{2029}b"] {
+            assert!(!name_allowed(OsStr::new(name), any), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn only_fully_described_apple_double_files_count_as_metadata() {
+        fn file(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+            let mut data = vec![0, 5, 0x16, 7, 0, 2, 0, 0];
+            data.extend([0; 16]);
+            data.extend((entries.len() as u16).to_be_bytes());
+            for (id, offset, length) in entries {
+                for word in [id, offset, length] {
+                    data.extend(word.to_be_bytes());
+                }
+            }
+            data
+        }
+        let normal = file(&[(9, 50, 3760), (2, 3810, 286)]);
+        assert!(apple_double_layout(&normal, 4096));
+        assert!(!apple_double_layout(&normal, 4000), "entry past the end");
+        assert!(!apple_double_layout(&normal, 5_000_000), "unexplained data");
+        assert!(!apple_double_layout(&normal[..40], 4096), "cut short");
+        assert!(!apple_double_layout(&normal[..8], 8));
+        assert!(!apple_double_layout(&file(&[]), 26));
+        assert!(!apple_double_layout(&file(&[(1, 38, 10)]), 48), "data fork");
+        assert!(!apple_double_layout(
+            &file(&[(2, u32::MAX, u32::MAX)]),
+            4096
+        ));
+        let mut version = normal.clone();
+        version[5] = 1;
+        assert!(!apple_double_layout(&version, 4096));
     }
 
     #[test]

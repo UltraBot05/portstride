@@ -812,6 +812,32 @@ fn modified_source_is_detected_before_commit() {
 }
 
 #[test]
+fn a_growing_source_stops_at_its_planned_size() {
+    let fixture = Fixture::new(&vec![7; BUFFER + 10]).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut grown = false;
+    let failure = copy_with_hook(
+        &fixture,
+        MetadataPolicy::BytesOnlyAcknowledged,
+        &cancel,
+        &mut |phase, _| {
+            if phase == "before_write" && !grown {
+                grown = true;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(fixture.root.join("source"))?
+                    .set_len(20 * BUFFER as u64)?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(failure.progress.written <= BUFFER as u64 + 10);
+    assert_eq!(failure.staging, StageDisposition::Removed);
+    assert!(!fixture.root.join("destination").exists());
+}
+
+#[test]
 fn replaced_destination_directory_is_detected() {
     let fixture = Fixture::new(b"source").unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);

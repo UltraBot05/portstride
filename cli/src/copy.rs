@@ -12,7 +12,7 @@ use std::{
 
 const USAGE: &str =
     "Usage: portstride copy <file or folder>... --destination <folder> --accept-metadata-loss";
-const METADATA: &str = "Portstride copies file contents only. Dates, permissions, ACLs, extended attributes and other metadata are not copied. Add --accept-metadata-loss to continue on those terms.";
+const METADATA: &str = "Portstride copies file contents only. Dates, permissions, ACLs, extended attributes and other metadata are not copied. This includes the mark macOS uses to warn about downloaded files, so treat copies of downloads with care. Add --accept-metadata-loss to continue on those terms.";
 
 struct Arguments {
     sources: Vec<PathBuf>,
@@ -77,7 +77,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     }
     let cancel =
         cancel_on_interrupt().map_err(|error| format!("Cannot handle interruption: {error}"))?;
-    let prepared = match prepare(&arguments.sources, &arguments.destination) {
+    let prepared = match prepare(&arguments.sources, &arguments.destination, cancel) {
         Ok(prepared) => prepared,
         Err(refusal) => {
             // Debug formatting escapes control characters in untrusted names.
@@ -89,9 +89,16 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     let (files, bytes) = (prepared.files, prepared.bytes);
     say!(
         std::io::stdout(),
-        "Copying {}, {bytes} bytes. Do not change the source or destination until it finishes.",
-        plural(files)
+        "Copying {}, {bytes} bytes, to {:?}. Do not change the source or destination until it finishes.",
+        plural(files),
+        prepared.destination()
     );
+    if !prepared.free_space_known {
+        say!(
+            std::io::stdout(),
+            "The destination did not report its free space, so it could not be checked."
+        );
+    }
     let terminal = std::io::stderr().is_terminal();
     let mut shown: Option<Instant> = None;
     let report = prepared.run(MetadataLossAccepted, cancel, &mut |progress| {
@@ -103,9 +110,13 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if shown.is_some() {
         say!(std::io::stderr());
     }
-    let (mut waiting, mut sidecars) = (0usize, 0usize);
+    let (mut waiting, mut sidecars, mut reserved) = (0usize, 0usize, 0usize);
     for item in &report.items {
         let line = match &item.status {
+            Status::Copied { reserved: true, .. } => {
+                reserved += 1;
+                None
+            }
             Status::Copied { .. } | Status::FolderCreated => None,
             Status::MetadataNotCopied => {
                 sidecars += 1;
@@ -131,6 +142,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         "{} copied and verified.",
         plural(report.copied())
     );
+    if reserved > 0 {
+        say!(
+            std::io::stdout(),
+            "This drive cannot protect the final rename fully, so a slightly weaker method was used. See docs/copy.md."
+        );
+    }
     if sidecars > 0 {
         let (s, were) = if sidecars == 1 {
             ("", "was")

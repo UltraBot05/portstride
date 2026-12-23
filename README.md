@@ -15,7 +15,7 @@ Portstride is a file-transfer app in development for macOS, with Windows planned
 | M4 to M6 Native macOS app | Not started |
 | M7 to M8 Native Windows app | Not started |
 
-In M1, files and folders are copied one at a time. Each copy goes to a temporary file, is read back and checked with SHA-256, and is then renamed into place without replacing an existing file. Volumes such as exFAT need a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit). Only file contents are copied; permissions, dates, extended attributes and ACLs are not preserved yet.
+In M1, files and folders are copied one at a time. Each copy goes to a temporary file, is flushed, read back through macOS and checked with SHA-256, and is then renamed into place without replacing an existing file. Volumes such as exFAT need a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit). Only file contents are copied; permissions, dates, extended attributes and ACLs are not preserved yet.
 
 Results for the copy engine on real volumes, using disposable disk images:
 
@@ -30,10 +30,10 @@ No physical or removable drives have been tested.
 
 ## Try the inspector
 
-You need macOS and a Rust toolchain with edition 2024 support (1.85 or later).
+You need macOS and a Rust toolchain with edition 2024 support (1.88 or later).
 
 ```sh
-cargo run -p portstride -- inspect /path/to/source --destination /path/to/directory
+cargo run --locked -p portstride -- inspect /path/to/source --destination /path/to/directory
 ```
 
 It reports what it found and any known problems, such as a file too large for a FAT32 drive or a name that already exists. Add `--json` for a machine-readable report. A clean result does not guarantee that a later copy will succeed. See [the inspect reference](docs/inspect.md) for exit codes, the report format and known limitations.
@@ -41,10 +41,10 @@ It reports what it found and any known problems, such as a file too large for a 
 ## Copy files
 
 ```sh
-cargo run --release -p portstride -- copy /path/to/folder --destination /path/to/directory --accept-metadata-loss
+cargo run --release --locked -p portstride -- copy /path/to/folder --destination /path/to/directory --accept-metadata-loss
 ```
 
-It checks for problems before writing, never overwrites an existing file, and lists anything it did not copy. It is much slower than `cp`, because it flushes and verifies every file. Read [the copy reference](docs/copy.md) before using it.
+It checks for problems before writing, never overwrites an existing file, and lists anything it did not copy, except recognized macOS `._` metadata files, which it counts. It is much slower than `cp`, because it flushes and verifies every file. Read [the copy reference](docs/copy.md) before using it.
 
 ## Repository layout
 
@@ -61,8 +61,8 @@ It checks for problems before writing, never overwrites an existing file, and li
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 python3 -m unittest discover -s tools -p 'test_m13*.py'
 ```
 

@@ -65,7 +65,8 @@ Inode numbers of empty exFAT files are provisional. The probe saw different numb
 
 - **Metadata acknowledgement** is the `--accept-metadata-loss` option. Without it the command refuses before looking at any path.
 - **Destination trust** is checked rather than acknowledged. The folder must belong to the user and have no group or other write permission. Its ancestors must belong to the user or root, and be writable by others only if sticky. ACLs are not examined, and the check means little on volumes that ignore ownership.
-- **Paths** are made canonical once, after refusing a selected symbolic link. The folders are then opened without following links, and their identities are checked before every item.
+- **Inherited ACLs** are removed from each new file and folder before data is written, because they grant access in addition to the mode. Failure stops the copy. There is a short gap between creating an empty file and removing its rules.
+- **Paths** are made canonical once, after refusing a selected symbolic link. A linked destination is followed, and the real folder is printed. The folders are then opened without following links, and their identities are checked before every item.
 - **Names** are no longer limited to an ASCII subset. The filesystem decides whether two names are equivalent, through exclusive creation and rename. Temporary-file names and `._` names are still refused as final names.
 - **Structured events, issue codes and JSON output** are not implemented for copying.
 
@@ -102,6 +103,6 @@ M1.3: only after M1.2 acceptance and separate explicit approval for image lifecy
 ## Open decisions
 
 - Exact API/CLI spelling, event serialization, error mapping and approved SHA-256 dependency version are M1.1 implementation choices subject to review; no new schema exists yet.
-- How the caller establishes the trusted-directory/no-concurrent-writer assumption, and whether a stronger platform mechanism can reduce it, must be resolved before enabling any copy execution; acknowledgement alone does not prove it. If the assumption is unacceptable, keep execution disabled rather than claim a guarantee the OS interfaces do not provide.
+- How the caller establishes the trusted-directory/no-concurrent-writer assumption, and whether a stronger platform mechanism can reduce it, had to be resolved before enabling any copy execution; acknowledgement alone does not prove it. **Resolved in part on 2026-12-23:** the command checks owners and permission bits, does not detect ACLs that let others change the folder, and states this limit. If the assumption is unacceptable, keep execution disabled rather than claim a guarantee the OS interfaces do not provide.
 - Actual `RENAME_EXCL` support and atomicity on each mounted filesystem, directory sync behavior, stronger power-loss guarantees, source snapshots and metadata preservation require evidence. The reserved commit is the only approved fallback.
 - A stronger move verification policy, source deletion, replacement, resumable journal, Windows execution and concurrency are outside M1.0 and need their own decisions and authorization.

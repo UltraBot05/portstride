@@ -511,7 +511,10 @@ impl Job {
                             error: "other users can write to the new folder".into(),
                         });
                     }
-                    if let Err(error) = checked_dir(&dest_parent, name, &created) {
+                    // Cleared before anything is created inside, so nothing inherits it.
+                    if let Err(error) = checked_dir(&dest_parent, name, &created)
+                        .and_then(|folder| crate::acl::clear(&folder))
+                    {
                         return Ok(Outcome::DirectoryCreationUncertain {
                             error: error.to_string(),
                         });

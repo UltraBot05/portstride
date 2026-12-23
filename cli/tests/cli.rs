@@ -199,3 +199,24 @@ fn denied_destination_is_reported_in_json_without_exposing_paths() {
     );
     assert!(!text.contains(root.to_str().unwrap()));
 }
+
+#[test]
+#[cfg(unix)]
+fn inspect_survives_a_closed_output_pipe() {
+    let output = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "{ sleep 0.3; \"$1\" inspect . --destination . ; echo code=$? >&2; } | /usr/bin/true",
+            "sh",
+            env!("CARGO_BIN_EXE_portstride"),
+        ])
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("code="), "{text}");
+    assert!(
+        !text.contains("code=101") && !text.contains("panicked"),
+        "{text}"
+    );
+}

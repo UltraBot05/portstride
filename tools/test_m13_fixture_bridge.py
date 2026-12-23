@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 import os
 import io
@@ -9,6 +10,19 @@ import m13_fixture_bridge as bridge
 
 
 class BridgeTests(unittest.TestCase):
+    def test_untracked_source_files_fail_the_revision_check(self):
+        revision = 'a' * 40
+        for listing, accepted in ((b'', True), (b'?? tools/json.py\n', False)):
+            def run(argv, **kwargs):
+                out = revision.encode() if 'rev-parse' in argv else listing if 'status' in argv else b''
+                return subprocess.CompletedProcess(argv, 0, out, b'')
+            with mock.patch.object(bridge.subprocess, 'run', side_effect=run):
+                if accepted:
+                    bridge.verify_revision(revision)
+                else:
+                    with self.assertRaises(ValueError):
+                        bridge.verify_revision(revision)
+
     def test_bridge_prerequisites_reject_missing_archived_attachment(self):
         with mock.patch.object(bridge.attach, 'archive_path', return_value='/missing'):
             with self.assertRaises((FileNotFoundError, ValueError)):

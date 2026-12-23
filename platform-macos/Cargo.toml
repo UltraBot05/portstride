@@ -2,6 +2,7 @@
 name = "portstride-platform-macos"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
 portstride-engine = { path = "../engine" }

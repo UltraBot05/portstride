@@ -1,4 +1,5 @@
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+#![forbid(unsafe_code)]
+use std::{ffi::OsString, io::Write, path::PathBuf, process::ExitCode};
 
 #[cfg(target_os = "macos")]
 mod copy;
@@ -56,14 +57,32 @@ fn run() -> Result<ExitCode, String> {
         portstride_engine::PathDisplay::Redacted
     };
     let report = portstride_engine::inspect_with_paths(&sources, &dest, caps, display);
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|e| format!("Cannot serialize report: {e}"))?
-        );
+    let json_text = if json {
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("Cannot serialize report: {e}"))?
     } else {
-        println!(
+        String::new()
+    };
+    match print(&report, json.then_some(json_text.as_str())) {
+        // The reader closed the pipe; the exit code still reports the result.
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            return Err(format!("Cannot write report: {error}"));
+        }
+        _ => {}
+    }
+    Ok(match report.status {
+        "complete" => ExitCode::SUCCESS,
+        "blocked" => ExitCode::from(1),
+        _ => ExitCode::from(3),
+    })
+}
+fn print(report: &portstride_engine::Report, json: Option<&str>) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    if let Some(json_text) = json {
+        writeln!(out, "{}", json_text)?;
+    } else {
+        writeln!(
+            out,
             "Preflight: {} (scan {})",
             report.status,
             if report.inventory.complete {
@@ -71,36 +90,38 @@ fn run() -> Result<ExitCode, String> {
             } else {
                 "partial"
             }
-        );
-        println!("Transfer readiness: not assessed; no transfer is authorized.");
-        println!(
+        )?;
+        writeln!(
+            out,
+            "Transfer readiness: not assessed; no transfer is authorized."
+        )?;
+        writeln!(
+            out,
             "{} files, {} directories, {} symbolic links, {} logical bytes",
             report.inventory.files,
             report.inventory.directories,
             report.inventory.symlinks,
             report.inventory.logical_bytes
-        );
-        println!(
+        )?;
+        writeln!(
+            out,
             "Destination filesystem: {}",
             report
                 .destination
                 .filesystem
                 .as_deref()
                 .unwrap_or("unknown")
-        );
+        )?;
         for issue in &report.issues {
-            println!(
+            writeln!(
+                out,
                 "{} {} {:?}: {}",
                 issue.severity, issue.code, issue.affected_paths, issue.evidence
-            );
+            )?;
             for remedy in &issue.remedies {
-                println!("  {}: {}", remedy.action, remedy.description);
+                writeln!(out, "  {}: {}", remedy.action, remedy.description)?;
             }
         }
     }
-    Ok(match report.status {
-        "complete" => ExitCode::SUCCESS,
-        "blocked" => ExitCode::from(1),
-        _ => ExitCode::from(3),
-    })
+    out.flush()
 }

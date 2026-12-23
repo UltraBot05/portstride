@@ -6,7 +6,9 @@
 //! copier's own temporary files.
 use crate::{
     copy_orchestrator::{ItemResult, Job, Outcome, folder_name, open_dir},
-    copy_transaction::{CommitState, CopyFailure, ReservationDisposition, StageDisposition},
+    copy_transaction::{
+        CommitMethod, CommitState, CopyFailure, ReservationDisposition, StageDisposition,
+    },
     job_plan::{ItemKind, NameBehavior, Plan, PlanError, UnsupportedKind, plan_selection},
 };
 use portstride_engine::Capabilities;
@@ -44,6 +46,14 @@ pub struct Prepared {
     selections: Vec<(PathBuf, Plan)>,
     pub files: usize,
     pub bytes: u64,
+    /// False when the volume did not report its free space.
+    pub free_space_known: bool,
+}
+impl Prepared {
+    /// The real folder, after following links in the requested path.
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
@@ -54,6 +64,9 @@ pub struct Progress {
 pub enum Status {
     Copied {
         bytes: u64,
+        /// Committed over a reserved empty file, because the volume has no
+        /// exclusive rename.
+        reserved: bool,
     },
     FolderCreated,
     /// Not a regular file or folder; the reason says what it is.
@@ -138,9 +151,14 @@ fn plan_refusal(parent: &Path, selected: &Path, error: PlanError) -> Refusal {
         PlanError::DestinationInsideSource => {
             refuse(selected, "the destination is inside this folder")
         }
+        PlanError::PathTooLong(path) => refuse(
+            parent.join(join(&path)),
+            "its path would be too long in the destination",
+        ),
+        PlanError::Cancelled => refuse(selected, "stopped at your request"),
         PlanError::LimitExceeded => refuse(
             selected,
-            "more than 100,000 items or 64 nested folders in one selection",
+            "too many items for one selection, or more than 64 nested folders; select less at a time",
         ),
         PlanError::DirectoryAlias => refuse(selected, "it changed while it was being checked"),
         PlanError::Io(error) => refuse(selected, error.to_string()),
@@ -208,7 +226,13 @@ fn check_space(
 }
 
 /// Check a copy without writing anything.
-pub fn prepare(sources: &[PathBuf], destination: &Path) -> Result<Prepared, Refusal> {
+///
+/// Setting `cancel` stops the check, which is then refused.
+pub fn prepare(
+    sources: &[PathBuf],
+    destination: &Path,
+    cancel: &AtomicBool,
+) -> Result<Prepared, Refusal> {
     let requested = destination;
     let destination = std::fs::canonicalize(requested)
         .map_err(|error| refuse(requested, format!("cannot open the destination: {error}")))?;
@@ -236,6 +260,9 @@ pub fn prepare(sources: &[PathBuf], destination: &Path) -> Result<Prepared, Refu
         Some("apfs") => NameBehavior::AnyPrintable,
         _ => NameBehavior::Portable,
     };
+    // The copier reopens folders by full path, which the system limits.
+    let max_path_bytes =
+        (libc::PATH_MAX as usize).saturating_sub(destination.as_os_str().len() + 1);
     let mut names = BTreeSet::new();
     let (mut selections, mut files) = (Vec::new(), Vec::new());
     for source in sources {
@@ -253,8 +280,15 @@ pub fn prepare(sources: &[PathBuf], destination: &Path) -> Result<Prepared, Refu
             return Err(refuse(source, "another selection has the same name"));
         }
         let source_folder = open(parent)?;
-        let plan = plan_selection(&source_folder, name, &folder, behavior)
-            .map_err(|error| plan_refusal(parent, source, error))?;
+        let plan = plan_selection(
+            &source_folder,
+            name,
+            &folder,
+            behavior,
+            max_path_bytes,
+            cancel,
+        )
+        .map_err(|error| plan_refusal(parent, source, error))?;
         files.extend(
             plan.items()
                 .iter()
@@ -264,21 +298,6 @@ pub fn prepare(sources: &[PathBuf], destination: &Path) -> Result<Prepared, Refu
                     (parent.join(join(item.path())), bytes)
                 }),
         );
-        // The copier reopens folders by full path, which the system limits.
-        let longest = plan
-            .items()
-            .iter()
-            .map(|item| join(item.path()))
-            .find(|item| {
-                destination.as_os_str().len() + 1 + item.as_os_str().len()
-                    >= libc::PATH_MAX as usize
-            });
-        if let Some(item) = longest {
-            return Err(refuse(
-                parent.join(item),
-                "its path would be too long in the destination",
-            ));
-        }
         selections.push((parent.to_path_buf(), plan));
     }
     let bytes = check_space(&files, &destination, &capabilities)?;
@@ -287,6 +306,7 @@ pub fn prepare(sources: &[PathBuf], destination: &Path) -> Result<Prepared, Refu
         selections,
         files: files.len(),
         bytes,
+        free_space_known: capabilities.available_bytes.is_some(),
     })
 }
 
@@ -317,6 +337,7 @@ fn describe(result: ItemResult) -> Item {
         Outcome::DirectoryCreated => Status::FolderCreated,
         Outcome::Committed(done, ..) => Status::Copied {
             bytes: done.progress.verified,
+            reserved: done.commit == CommitMethod::ReservedReplace,
         },
         Outcome::Unsupported(UnsupportedKind::MetadataSidecar) => Status::MetadataNotCopied,
         Outcome::Unsupported(kind) => Status::NotCopied(unsupported(kind)),
@@ -445,6 +466,24 @@ pub fn cancel_on_interrupt() -> io::Result<&'static AtomicBool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_during_the_check_refuses_the_copy() {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let name = format!("portstride-check-{:032x}", u128::from_le_bytes(nonce));
+        let destination = std::env::temp_dir().join(name);
+        std::fs::create_dir(&destination).unwrap();
+        let sources = [PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        let refusal = |cancel| {
+            prepare(&sources, &destination, &AtomicBool::new(cancel))
+                .err()
+                .map(|refusal| refusal.reason)
+        };
+        assert_eq!(refusal(false), None);
+        assert_eq!(refusal(true).as_deref(), Some("stopped at your request"));
+        std::fs::remove_dir(&destination).unwrap();
+    }
 
     #[test]
     fn space_and_file_limits_refuse_only_known_excess() {

@@ -416,9 +416,12 @@ fn macos_sidecars_are_counted_as_accepted_metadata_loss() {
     let (_, source, destination) = setup();
     let folder = source.join("folder");
     fs::create_dir(&folder).unwrap();
-    let header = [0, 5, 0x16, 7, 0, 2, 0, 0];
+    // Version 2 with one empty resource fork entry.
+    let mut header = vec![0, 5, 0x16, 7, 0, 2, 0, 0];
+    header.extend([0; 16]);
+    header.extend([0, 1, 0, 0, 0, 2, 0, 0, 0, 38, 0, 0, 0, 0]);
     fs::write(folder.join("photo"), b"photo").unwrap();
-    fs::write(folder.join("._photo"), header).unwrap();
+    fs::write(folder.join("._photo"), &header).unwrap();
     let output = copy(&[&folder], &destination);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert!(
@@ -431,7 +434,7 @@ fn macos_sidecars_are_counted_as_accepted_metadata_loss() {
     // Without its main file, or without the format's header, it may be real data.
     let other = source.join("other");
     fs::create_dir(&other).unwrap();
-    fs::write(other.join("._alone"), header).unwrap();
+    fs::write(other.join("._alone"), &header).unwrap();
     fs::write(other.join("notes"), b"notes").unwrap();
     fs::write(other.join("._notes"), b"my own text").unwrap();
     let output = copy(&[&other], &destination);
@@ -450,4 +453,69 @@ fn an_existing_name_is_described_as_such() {
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output).contains("already exists in the destination"));
     assert!(!text(&output).contains("differ only"), "{}", text(&output));
+}
+
+#[test]
+fn copies_do_not_inherit_access_for_others() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("private"), b"secret").unwrap();
+    let rule = "everyone allow read,write,append,file_inherit,directory_inherit";
+    assert!(
+        Command::new("/bin/chmod")
+            .args(["+a", rule])
+            .arg(&destination)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let single = source.join("single");
+    fs::write(&single, b"secret").unwrap();
+    let output = copy(&[&folder, &single], &destination);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let copied = destination.join("folder");
+    let paths = [
+        copied.clone(),
+        copied.join("private"),
+        destination.join("single"),
+    ];
+    for path in paths {
+        let listing = Command::new("/bin/ls")
+            .arg("-lde")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!text(&listing).contains("allow"), "{}", text(&listing));
+    }
+}
+
+#[test]
+fn the_real_destination_is_shown_before_copying() {
+    let (root, source, destination) = setup();
+    fs::write(source.join("file"), b"data").unwrap();
+    let link = root.join("link");
+    symlink(&destination, &link).unwrap();
+    let output = copy(&[&source.join("file")], &link);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let real = fs::canonicalize(&destination).unwrap();
+    assert!(
+        text(&output).contains(real.to_str().unwrap()),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn sidecars_with_unexplained_data_are_listed() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("r"), b"r").unwrap();
+    let mut data = vec![0, 5, 0x16, 7];
+    data.extend(vec![9; 100_000]);
+    fs::write(folder.join("._r"), data).unwrap();
+    let output = copy(&[&folder], &destination);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    assert!(text(&output).contains("folder/._r"), "{}", text(&output));
 }

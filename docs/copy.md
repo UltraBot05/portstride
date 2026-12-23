@@ -9,17 +9,19 @@ portstride copy <file or folder>... --destination <folder> --accept-metadata-los
 ## What it does
 
 1. **Checks first.** It lists everything selected and refuses, before writing anything, if a name already exists, a file or the total is too large, a name is unsuitable, or the destination is unsafe.
-2. **Copies one file at a time.** Each file goes to a temporary `.portstride-…` file, is flushed, read back and compared using SHA-256, and only then given its final name.
+2. **Copies one file at a time.** Each file goes to a temporary `.portstride-…` file, is flushed, read back and compared using SHA-256, and only then given its final name. The read-back goes through macOS, which may answer from memory, so it does not prove what the drive itself holds.
 3. **Stops at the first failure.** Files already copied stay. The rest are listed as not attempted.
 
 It never overwrites, moves or deletes your files. Ctrl-C stops it and removes the unfinished temporary file. On volumes without exclusive rename, such as exFAT and FAT32, the final step is [slightly weaker](m1-executor-contract.md#reserved-commit).
 
 ## What is not copied
 
-- **Metadata.** Dates, permissions, ACLs, extended attributes, Finder tags and resource forks are lost. New files are readable only by you. `--accept-metadata-loss` confirms that you accept this.
+- **Metadata.** Dates, permissions, ACLs, extended attributes, Finder tags and resource forks are lost. New files are readable only by you; access rules inherited from the destination folder are removed. `--accept-metadata-loss` confirms that you accept this.
+- **The downloaded-file mark.** macOS marks downloads and warns you when you first open them. Copies lose this mark, so check downloads before you copy them.
+- **Sparse files.** Empty regions are written out in full. A virtual machine disk can take far more space in the destination.
 - **Some items inside a folder.** Symbolic links, files with several hard links, special files and custom folder icons are listed as not copied. The rest of the folder is copied, and the result is reported as incomplete.
 
-- **Hidden `._` files.** macOS keeps metadata in these on volumes such as exFAT. One that sits beside its main file and has the right format is counted, not listed, and does not make the copy incomplete, because you accepted metadata loss. Any other `._` file is listed as not copied.
+- **Hidden `._` files.** macOS keeps metadata in these on volumes such as exFAT. One that sits beside its main file and is entirely valid metadata is counted, not listed, and does not make the copy incomplete, because you accepted metadata loss. Any other `._` file is listed as not copied.
 
 ## Exit codes
 
@@ -32,12 +34,12 @@ It never overwrites, moves or deletes your files. Ctrl-C stops it and removes th
 
 ## Limits
 
-- The destination must belong to you and not be writable by other users, and neither may its parent folders. Permission bits are checked, ACLs are not. Volumes that ignore ownership report every file as yours, so the check means little there.
+- The destination must belong to you and not be writable by other users, and neither may its parent folders. Permission bits are checked. An ACL that lets others change the destination folder is not detected. Volumes that ignore ownership report every file as yours, so the check means little there.
 - Some external drives may give their top folder group-write permission. Those would be refused. This has not been checked on real drives.
-- Do not change the source or destination during a copy. Many changes are detected and stop it, but not all. Files added to a source folder after it was checked may go unnoticed.
+- Do not change the source or destination during a copy. Many changes are detected and stop it, but not all. Do not copy open databases or running virtual machines. Files added to a source folder after it was checked may go unnoticed.
 - Names must be valid Unicode without control or text-direction characters. Destinations other than APFS also refuse names that Windows cannot use, such as `what?.txt`. One such name refuses the whole selection.
 - Two selected names that differ only in how an accent is encoded are found at the second file, not in the first check. Nothing is overwritten.
-- One selection can hold 100,000 items and 64 nested folders. Folders on another volume must be selected separately.
-- Each file is flushed to the drive, but a flush does not guarantee that data survives a power cut. An interrupted copy cannot be resumed. If Portstride is force-quit, a `.portstride-…` temporary file stays in the destination; you can delete it.
+- One selection can hold 100,000 items and 64 nested folders. Very deep trees reach a lower limit, to keep memory use bounded. Folders on another volume must be selected separately.
+- Each file is flushed to the drive, but a flush does not guarantee that data survives a power cut. An interrupted copy cannot be resumed. If Portstride is force-quit, a `.portstride-…` temporary file stays in the destination; you can delete it. On exFAT and FAT32, a crash or unplugging at the last step can also leave an **empty file under the real name**. A repeat copy is then refused because the name exists, so check the size before assuming the file was copied.
 - After an incomplete folder copy, a repeat is refused because the folder now exists. Remove the partial copy yourself or choose another destination.
 - iCloud files that are not downloaded are untested.

@@ -1,5 +1,7 @@
 # M1.2 sequential copy experiment
 
+**Historical record.** It describes the project before the [copy command](copy.md) was added on 2026-12-23.
+
 The macOS planner and orchestrator are internal. The only construction path for the job executor is in the test fixture code. There is no copy command, public copy API, or authority derived from an M0 inspection report. A job requires the bytes-only metadata acknowledgement and a plan bound to the held source and destination root identities. The planner's conventional name-behavior setting is an explicit fixture assumption, not a filesystem capability measurement.
 
 ## Planning and execution

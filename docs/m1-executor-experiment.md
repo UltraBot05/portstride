@@ -1,5 +1,7 @@
 # M1.1 disposable copy experiment
 
+**Historical record.** It describes the project before the [copy command](copy.md) was added on 2026-12-23.
+
 Status: M1.1 accepted for controlled single-file copying under the trusted-directory assumptions below. The macOS transaction and its descriptor-based authorization provider compile in the platform library. The provider is internal to the crate; there is no copy command or public executor. The M1.0 contract and original specifications remain the design baseline.
 
 The tests create a randomly named directory below the process temporary directory, open it through descriptor-relative operations, and create their own source file. Copying uses a separate bytes-only acknowledgement, an exclusive 0600 staging file, a bounded buffer, SHA-256 staging readback, a staging-file sync, and macOS exclusive rename. Final permissions are the creation mode restricted by the process umask; metadata preservation and power-loss durability are not promised. Tests compare source and destination bytes and use the system `shasum` command for an independent digest check.
