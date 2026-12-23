@@ -1,6 +1,6 @@
 # M1 acceptance review
 
-Recommendation: **accept M1 with the limits below**. The [roadmap](../adaptive-transfer-spec/docs/08_ROADMAP.md) gate is met on disposable volumes. This is not a claim of readiness for general use, and no physical drive has been tested. Acceptance is the owner's decision, and does not start M2.
+**The owner accepted M1 with the limits below on 2026-12-23.** The [roadmap](../adaptive-transfer-spec/docs/08_ROADMAP.md) gate is met on disposable volumes. This is not a claim of readiness for general use, and no physical drive has been tested. Acceptance does not start M2.
 
 Reviewed on 2026-12-23 against the specifications, the [executor contract](m1-executor-contract.md) and the [M1.3 plan](m1-3-validation-plan.md).
 

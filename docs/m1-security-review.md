@@ -1,6 +1,6 @@
 # M1 security review
 
-On 2026-12-23 the owner asked for three independent reviews before publishing M1. Each reviewer worked read-only on commit `85ed4a4` with its own area: scope and feasibility, code vulnerabilities, and attack prevention with every other exposed surface. None found a critical or high problem, a way to overwrite a file, or a false success outside the documented limits.
+On 2026-12-23 the owner asked for three independent reviews before publishing M1. Each reviewer worked read-only on commit `6397af3` with its own area: scope and feasibility, code vulnerabilities, and attack prevention with every other exposed surface. None found a critical or high problem, a way to overwrite a file, or a false success outside the documented limits.
 
 Severity is the reviewers' own. "Fixed" means changed and tested after the review; the fixes were not independently reviewed.
 
@@ -45,7 +45,6 @@ Severity is the reviewers' own. "Fixed" means changed and tested after the revie
 | The test harness is built beside the main program | It cannot change existing files. |
 | The disk runner cannot prove which commit a program was built from | The digest and commit are both recorded, but separately. |
 | No automated checks on GitHub, and no online check of dependencies for known problems | Both need the owner's approval. |
-| No license | The owner's decision. |
 
 ## Limits
 

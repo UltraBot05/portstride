@@ -230,7 +230,7 @@ exFAT and FAT32 runs are on hold. The review identified four likely incompatibil
 
 ## Case-sensitive APFS results
 
-On 2026-12-23, under one owner approval, `tools/m13_disk_run.py` completed the whole lifecycle once on macOS 27.3 (26C62), arm64. It used revision `ba8b82ada2375caeb04baae86089d83853df4c2a` and the test binary with SHA-256 `a33e2e90191e3c4ca1610d21289c77b52208e114a5eaced5588cb632d10453d5`. The Rust source was unchanged since that binary was built.
+On 2026-12-23, under one owner approval, `tools/m13_disk_run.py` completed the whole lifecycle once on macOS 27.3 (26C62), arm64. It used revision `9efe103ea715c0456ff455cdfb568ee8382a087d` and the test binary with SHA-256 `a33e2e90191e3c4ca1610d21289c77b52208e114a5eaced5588cb632d10453d5`. The Rust source was unchanged since that binary was built.
 
 All eight fixture tests passed. The mount reported APFS and the descriptor probe returned case-sensitive in every check. Before detach, the runner's own hashing found 643 equal source and destination pairs and exactly the two deliberate conflicts, whose destinations kept their original bytes. Detach and image removal were verified. A separate check afterwards found all 180 archived records matching their digests, no nonzero command exit, no attached image, and the image file absent. The raw records are retained in the private evidence run; the run directory keeps its manifest and an empty mount folder.
 
@@ -259,7 +259,7 @@ Normal detach now accepts the mount identity recorded at attachment when no copy
 
 ## exFAT probe results
 
-On 2026-12-23, under its own owner approval, the probe completed once on a disposable 6 GiB exFAT image on macOS 27.3 (26C62), arm64, at revision `caf14d746394198a3ae646c60e8b34e1a455b8db`. The mount reported `exfat` through FSKit. Detach and image removal were verified, and all 42 archived records matched their digests.
+On 2026-12-23, under its own owner approval, the probe completed once on a disposable 6 GiB exFAT image on macOS 27.3 (26C62), arm64, at revision `45990b6f4c66f627c6778aa02293947ee6408165`. The mount reported `exfat` through FSKit. Detach and image removal were verified, and all 42 archived records matched their digests.
 
 | Behavior | Observed | Effect on the current copy engine |
 | --- | --- | --- |
@@ -284,7 +284,7 @@ Before the disk run, these were tested only on the host's APFS storage by simula
 
 ## exFAT copy results
 
-On 2026-12-23, under one owner approval for two images, the extended probe and then the full copy tests each completed once on disposable exFAT images. Both used macOS 27.3 (26C62), arm64, and revision `b6cc5e030290b4a27adf71cb56474c1510cc9253`. The test binary had SHA-256 `34aa59d2d0739202c4387096c3274e57fe5852d52ce55605ecf8e629ae4d53fe`.
+On 2026-12-23, under one owner approval for two images, the extended probe and then the full copy tests each completed once on disposable exFAT images. Both used macOS 27.3 (26C62), arm64, and revision `57c77ca4226e543c4da8c07b60c9499cd715d7aa`. The test binary had SHA-256 `34aa59d2d0739202c4387096c3274e57fe5852d52ce55605ecf8e629ae4d53fe`.
 
 The probe found that:
 
@@ -310,7 +310,7 @@ These runs used a disk image, not a physical drive. They do not cover power loss
 
 ## FAT32 copy results
 
-On 2026-12-23, under one owner approval for two images, the probe and then the full copy tests each completed once on disposable FAT32 images. Both used macOS 27.3 (26C62), arm64, and revision `740443af2e7f05c3058689122b2714940360f161`. The test binary had SHA-256 `3e533031db113f805ecc02432cf987edff19047e079e0a301d407474b53035fb`.
+On 2026-12-23, under one owner approval for two images, the probe and then the full copy tests each completed once on disposable FAT32 images. Both used macOS 27.3 (26C62), arm64, and revision `d04b2357130e40ba452c2dc7ce929c53deb68cb6`. The test binary had SHA-256 `3e533031db113f805ecc02432cf987edff19047e079e0a301d407474b53035fb`.
 
 The probe gave the same answers as exFAT for every compatibility check: exclusive rename to a free name is unsupported, the reserved commit works for a file with data and an empty one, and a file's inode number changes when its first data is flushed.
 
@@ -345,7 +345,7 @@ The two columns are not equivalent. Portstride flushes, reads back and hashes ev
 
 ## Copy command results
 
-On 2026-12-23, `tools/m13_disk_run.py --command` ran the release build of `portstride copy` once on a disposable exFAT image and once on a disposable case-insensitive APFS image. Both runs used macOS 27.3, arm64, revision `6b28f1cbb474c78dee898c1b35638fd4d3b9afc5` and the program with SHA-256 `f14b2c117d104c002b9331033f7f21211876e2b650a2fb086aaccdd24e509e5a`.
+On 2026-12-23, `tools/m13_disk_run.py --command` ran the release build of `portstride copy` once on a disposable exFAT image and once on a disposable case-insensitive APFS image. Both runs used macOS 27.3, arm64, revision `5c53d766a217a0f2cb7cc51a01b333f715859353` and the program with SHA-256 `f14b2c117d104c002b9331033f7f21211876e2b650a2fb086aaccdd24e509e5a`.
 
 | Check | exFAT | APFS |
 | --- | --- | --- |
@@ -359,14 +359,29 @@ On 2026-12-23, `tools/m13_disk_run.py --command` ran the release build of `ports
 
 The top folder had mode 0700 on exFAT and 0755 on APFS, and belonged to the user. These images were mounted inside a private folder, so a drive mounted normally may differ.
 
-An earlier exFAT run on the same day, at revision `ad61a89`, stopped at the first comparison. exFAT lists accented names in decomposed Unicode form, and the checking script compared them exactly. A read-only inspection found every expected entry, and the three files with known contents matched. The script now compares composed forms. The owner approved removing that image and running again.
+An earlier exFAT run on the same day, at revision `f94845e`, stopped at the first comparison. exFAT lists accented names in decomposed Unicode form, and the checking script compared them exactly. A read-only inspection found every expected entry, and the three files with known contents matched. The script now compares composed forms. The owner approved removing that image and running again.
 
 Detach and removal were verified for all three images, every archived record matched its digest, and no image remained attached. FAT32 was not run with the command. Neither was a physical drive, an unplugged drive or a power loss.
 
 ## exFAT rerun after the security fixes
 
-On 2026-12-23, under its own owner approval, the same command check ran once on a new disposable exFAT image, at revision `2dbebfcd807cc441ef3a36a2ce240879fdad565c` with the program whose SHA-256 is `e5dfee1c7fbdc532296a070dab20cafdb873f9935816785512d61250d35ef81d`. macOS was 27.3, arm64.
+On 2026-12-23, under its own owner approval, the same command check ran once on a new disposable exFAT image, at revision `f2ecd02fb28b18e69a30f74ac1dc62804ac60d1e` with the program whose SHA-256 is `e5dfee1c7fbdc532296a070dab20cafdb873f9935816785512d61250d35ef81d`. macOS was 27.3, arm64.
 
 All five checks passed. Copies still work with the new step that removes inherited access rules, although this volume had no such rules to remove. Copying the folder back exited 0: the seven `._` files macOS had created were recognized and counted. The command also reported that it used the reserved commit. Detach and removal were verified, all archived records matched their digests, and no image remained attached.
 
 FAT32 was not rerun, and no physical drive has been tested.
+
+## Commit hashes
+
+Commit messages were edited before publication, which changed the hashes of 16 commits. The files in every commit stayed identical. This document uses the published hashes. The archived test records contain the original ones:
+
+| Published | In the test records | Commit |
+| --- | --- | --- |
+| `9efe103` | `ba8b82a` | Add single-approval M1.3 disk runner and evidence retention |
+| `45990b6` | `caf14d7` | Add filesystem compatibility probe and record case-sensitive APFS results |
+| `57c77ca` | `b6cc5e0` | Add reserved commit for volumes without exclusive rename |
+| `d04b235` | `740443a` | Test the FAT32 file-size limit on a real volume |
+| `f94845e` | `ad61a89` | Check the copy command on disposable volumes |
+| `5c53d76` | `6b28f1c` | Compare equivalent Unicode names in the copy command check |
+| `6397af3` | `85ed4a4` | Keep M0 open and add the decision log |
+| `f2ecd02` | `2dbebfc` | Fix the findings of three security reviews |

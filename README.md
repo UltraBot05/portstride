@@ -1,63 +1,106 @@
 # Portstride
 
-Portstride is a file-transfer app in development for macOS, with Windows planned later. The goal is to check a copy before it starts, pick a suitable strategy for the files and drives involved, and verify the result without ever silently overwriting or skipping anything.
+Portstride copies files and folders on macOS. It looks for problems before it writes anything, checks every file after copying it, and never replaces a file that already exists. If it could not copy something, it tells you what.
 
-**It is at an early stage.** It has two commands: `inspect`, which is read-only, and `copy`, which is new, copies file contents only, and has not been tested on physical external drives. Keep your originals.
+The project is at an early stage. Today it is a command-line tool written in Rust. A native Mac app is planned, followed by one for Windows.
 
-## Status
+> [!WARNING]
+> Portstride has only been tested on disk images, not on physical external drives. It copies file contents but not dates, permissions, Finder tags or other metadata. Keep your originals.
+
+## What a copy looks like
+
+```console
+$ portstride copy Photos --destination Backup --accept-metadata-loss
+Copying 3 files, 4200003 bytes, to "/Users/you/Backup". Do not change the source or destination until it finishes.
+Not copied (symbolic link): "Photos/link"
+3 files copied and verified.
+Items already copied remain in the destination.
+The copy is incomplete. Portstride did not change the source.
+```
+
+Portstride does not copy symbolic links yet, so it names the link and exits with code 3 instead of reporting success. Running the same command again changes nothing:
+
+```console
+$ portstride copy Photos --destination Backup --accept-metadata-loss
+"Photos": this name already exists in the destination; rename one or choose another folder
+Nothing was copied.
+```
+
+## Get started
+
+You need macOS and [Rust](https://rustup.rs) 1.88 or later. There are no downloads yet, so build it from source:
+
+```sh
+git clone https://github.com/UltraBot05/portstride.git
+cd portstride
+cargo build --release --locked
+```
+
+The program is then at `target/release/portstride`.
+
+### Check before copying
+
+```sh
+target/release/portstride inspect /path/to/source --destination /path/to/folder
+```
+
+`inspect` only reads. It counts what you selected and reports known problems, such as a file too large for a FAT32 drive or a name that is already taken. Add `--json` for a machine-readable report. A clean report does not guarantee that a later copy will succeed. The [inspect reference](docs/inspect.md) covers the exit codes and report format.
+
+### Copy
+
+```sh
+target/release/portstride copy /path/to/folder --destination /path/to/folder --accept-metadata-loss
+```
+
+You must pass `--accept-metadata-loss`, because Portstride does not preserve metadata yet. That includes the mark macOS uses to warn you about downloaded files. Press Ctrl-C to stop a copy. Read the [copy reference](docs/copy.md) before you use it on files you care about.
+
+## How it copies a file
+
+1. It checks the whole selection for name conflicts, size limits, free space and unsafe destination folders. Any problem stops the copy before the first write.
+2. It writes the file under a temporary name and computes a SHA-256 hash of the source as it reads.
+3. It asks the drive to save the data permanently, reads the copy back through macOS and compares the hashes.
+4. It renames the copy to its real name, using a system call that fails if the name is already taken.
+
+exFAT and FAT32 do not support that last call, so Portstride uses a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit) there. A crash at that moment can leave an empty file under the real name. The read-back can come from memory, so it catches copying errors but may miss a fault in the drive itself.
+
+These checks take time. Portstride copies one file at a time and is much slower than `cp`, mostly with small files. On the development Mac's internal drive, 1,000 files of 4 KiB took about 5.4 seconds and a single 1 GiB file took about 3.5 seconds. Copying several files at once is the next milestone.
+
+## What has been tested
+
+| Filesystem | Copy engine | `copy` command |
+| --- | --- | --- |
+| APFS, case-insensitive | Passed | Passed |
+| APFS, case-sensitive | Passed | Not run |
+| exFAT | Passed | Passed |
+| FAT32 | Passed, including refusal of a file over 4 GiB | Not run |
+
+All of these ran on disposable disk images. Physical drives, unplugging a drive during a copy, power loss, network drives and NTFS are untested. The [validation record](docs/m1-3-validation-plan.md) has the details.
+
+## Roadmap
 
 | Milestone | State |
 | --- | --- |
-| M0 Research and harness | [Open](docs/m0-acceptance-review.md): read-only checks accepted; timings against Finder, ditto, rsync and rclone wait until near the macOS beta |
-| M1 Safe copy MVP | [Reviewed](docs/m1-acceptance-review.md); awaiting the owner's acceptance |
-| M2 Adaptive file-level concurrency | Not started |
-| M3 Reliability, journaling and metadata | Not started |
-| M4 to M6 Native macOS app | Not started |
-| M7 to M8 Native Windows app | Not started |
+| M0: read-only checks and test tools | [Open](docs/m0-acceptance-review.md). The checks work. Speed comparisons with Finder, ditto, rsync and rclone wait until the Mac app is near its beta. |
+| M1: safe copying, one file at a time | [Accepted](docs/m1-acceptance-review.md) on 2026-12-23 |
+| M2: several files at once, tuned to the drive | Next |
+| M3: pause, resume, retry, conflict choices and metadata | Planned |
+| M4 to M6: native Mac app, from alpha to stable | Planned |
+| M7 and M8: native Windows app | Planned |
 
-In M1, files and folders are copied one at a time. Each copy goes to a temporary file, is flushed, read back through macOS and checked with SHA-256, and is then renamed into place without replacing an existing file. Volumes such as exFAT need a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit). Only file contents are copied; permissions, dates, extended attributes and ACLs are not preserved yet.
+The [full roadmap](adaptive-transfer-spec/docs/08_ROADMAP.md) lists what each milestone must prove before it counts as done.
 
-Results for the copy engine on real volumes, using disposable disk images:
-
-| Filesystem | Copy tests |
-| --- | --- |
-| APFS, case-insensitive | Passed |
-| APFS, case-sensitive | Passed |
-| exFAT | [Passed](docs/m1-3-validation-plan.md#exfat-copy-results) |
-| FAT32 | [Passed](docs/m1-3-validation-plan.md#fat32-copy-results), including refusal of a file over the 4 GiB limit |
-
-No physical or removable drives have been tested.
-
-## Try the inspector
-
-You need macOS and a Rust toolchain with edition 2024 support (1.88 or later).
-
-```sh
-cargo run --locked -p portstride -- inspect /path/to/source --destination /path/to/directory
-```
-
-It reports what it found and any known problems, such as a file too large for a FAT32 drive or a name that already exists. Add `--json` for a machine-readable report. A clean result does not guarantee that a later copy will succeed. See [the inspect reference](docs/inspect.md) for exit codes, the report format and known limitations.
-
-## Copy files
-
-```sh
-cargo run --release --locked -p portstride -- copy /path/to/folder --destination /path/to/directory --accept-metadata-loss
-```
-
-It checks for problems before writing, never overwrites an existing file, and lists anything it did not copy, except recognized macOS `._` metadata files, which it counts. It is much slower than `cp`, because it flushes and verifies every file. Read [the copy reference](docs/copy.md) before using it.
-
-## Repository layout
+## Development
 
 | Path | Contents |
 | --- | --- |
-| `engine/` | Portable Rust inspection engine |
-| `platform-macos/` | macOS filesystem probe and the copy engine |
-| `cli/` | The `portstride` command and the scanner harness |
-| `tools/` | Python scripts that run the real-volume tests on disposable images |
-| `docs/` | Test evidence, design contracts and validation plans |
-| `adaptive-transfer-spec/` | Original product and architecture specification |
+| `engine/` | Portable inspection rules and report format |
+| `platform-macos/` | macOS filesystem checks and the copy engine |
+| `cli/` | The `portstride` command and a tool for timing scans |
+| `tools/` | Python scripts that test copies on disposable disk images |
+| `docs/` | References, design contracts and test evidence |
+| `adaptive-transfer-spec/` | The original product specification |
 
-## Development
+Run these checks before you propose a change:
 
 ```sh
 cargo fmt --all -- --check
@@ -66,8 +109,14 @@ cargo test --workspace --locked
 python3 -m unittest discover -s tools -p 'test_m13*.py'
 ```
 
-The Python tests simulate the disk utilities and never create a disk image. Read [AGENTS.md](AGENTS.md) for the engineering and safety rules, and [the roadmap](adaptive-transfer-spec/docs/08_ROADMAP.md) for what comes next.
+The Python tests simulate the disk utilities and never create a disk image. [AGENTS.md](AGENTS.md) has the engineering and safety rules. The [decision log](docs/decisions.md) explains why the project works the way it does, including the ideas it rejected and the bugs found along the way.
+
+To report a security problem, follow [SECURITY.md](SECURITY.md).
 
 ## License
 
-No license has been selected yet, so publication does not grant permission to use, copy or modify this code.
+Copyright (C) 2026 UltraBot05
+
+Portstride is free software under the [GNU General Public License, version 3 only](LICENSE). You may use, study, share and change it. If you distribute it or a modified version, you must keep the copyright notices, mark your changes, and offer the complete source under the same license.
+
+It comes with no warranty, to the extent the law allows.

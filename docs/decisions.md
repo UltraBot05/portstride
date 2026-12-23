@@ -15,7 +15,7 @@ The central rule: **a file under its real name must be complete and verified, an
 | Milestone | What it adds | State |
 | --- | --- | --- |
 | M0 | `inspect`: read-only checks, plus test-data and scan-timing tools | Open: read-only checks accepted; copy timings wait until M4 ends or M5 starts |
-| M1 | `copy`: safe, sequential, verified copying | [Reviewed](m1-acceptance-review.md); awaiting acceptance |
+| M1 | `copy`: safe, sequential, verified copying | [Accepted](m1-acceptance-review.md) on 2026-12-23 |
 | M2 | Copying several files at once within one job, tuned to the drive | Not started |
 | M3 | Journal, pause and resume, retry, conflict choices, metadata | Not started |
 | M4–M6 | Native macOS app: alpha, beta, stable | Not started |
@@ -62,6 +62,7 @@ D-001 to D-009 come from the [specification](../adaptive-transfer-spec/docs/11_S
 | D-012 | No async runtime | One file at a time needs none. M2 may only need a small thread pool | Tokio from the start |
 | D-013 | Unknown is a value, not a guess | `Option` and `uncertainty` fields say "could not tell". A guess of "supported" could lose data | Assuming abilities from the filesystem's name |
 | D-014 | The name is Portstride | Chosen by the owner; replaces provisional names in the specification | — |
+| D-092 | License: GPL-3.0, version 3 only | The owner does not plan to sell it and does not want closed-source forks. Anyone who distributes a changed version must share its source and keep the copyright notices. It does not ban selling or reuse in a portfolio | Apache-2.0 and MIT allow closed forks. PolyForm Noncommercial bans commercial use but does not require shared source. No license would stop people from using the app |
 
 ## M0: looking without touching
 
@@ -248,7 +249,6 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 - How strict verification must be before a move may delete the source.
 - Rust-to-Swift connection: C interface or separate process.
 - Oldest supported macOS version, signing, and App Store or direct download.
-- License. The repository is public and has none.
 - Default number of parallel files in M2. The specification suggests starting at 4 within a range of 1 to 16; this must be measured.
 - **Before M2: the flush policy.** Whether every file needs `F_FULLFSYNC`, or several could share one. A reviewer measured, per 4 KiB file on the internal drive:
 
@@ -310,3 +310,4 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-23 | M0 kept open until near the macOS beta; three security reviews requested before pushing M1 |
 | 2026-12-23 | [Security reviews](m1-security-review.md) done: nothing critical or high; medium findings fixed or stated |
 | 2026-12-23 | Fixed command passed on an exFAT image before publishing |
+| 2026-12-23 | M1 accepted; GPL-3.0 chosen; README rewritten; first publication of M1 |
