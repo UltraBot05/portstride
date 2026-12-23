@@ -49,4 +49,4 @@ Severity is the reviewers' own. "Fixed" means changed and tested after the revie
 
 ## Limits
 
-The reviews ran on APFS. **The fixed command has not run on exFAT or FAT32.** Removing inherited rules uses system calls that are new to this project, so that run should come before relying on it there.
+The reviews ran on APFS. The fixed command then [passed on an exFAT image](m1-3-validation-plan.md#exfat-rerun-after-the-security-fixes). It has not run on FAT32 or on a physical drive.

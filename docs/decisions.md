@@ -146,7 +146,7 @@ This is weaker in two ways. Another program writing to that empty file at the la
 
 **D-051:** compare the open file and its name at the same moment, instead of comparing with an inode number remembered earlier.
 
-**D-052:** a `._` file is counted as accepted metadata loss only if its main file is beside it *and* its AppleDouble header is valid and accounts for the whole file. At first only the 4-byte marker `00 05 16 07` was checked, which could have hidden real data. Any other `._` file is listed and makes the copy incomplete, because it might be real data. This replaced an earlier rule under which every exFAT folder copy was reported as incomplete. The change has not been run on exFAT.
+**D-052:** a `._` file is counted as accepted metadata loss only if its main file is beside it *and* its AppleDouble header is valid and accounts for the whole file. At first only the 4-byte marker `00 05 16 07` was checked, which could have hidden real data. Any other `._` file is listed and makes the copy incomplete, because it might be real data. This replaced an earlier rule under which every exFAT folder copy was reported as incomplete. It passed on exFAT with files that macOS created.
 
 **D-053:** the filesystem decides whether two names are the same, through exclusive creation. Portstride does not rewrite names.
 
@@ -309,3 +309,4 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-23 | This log started |
 | 2026-12-23 | M0 kept open until near the macOS beta; three security reviews requested before pushing M1 |
 | 2026-12-23 | [Security reviews](m1-security-review.md) done: nothing critical or high; medium findings fixed or stated |
+| 2026-12-23 | Fixed command passed on an exFAT image before publishing |

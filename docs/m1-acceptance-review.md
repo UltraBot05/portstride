@@ -32,9 +32,9 @@ Reviewed on 2026-12-23 against the specifications, the [executor contract](m1-ex
 - A recognized `._` metadata file beside its main file no longer makes a copy incomplete. The number is printed. This is covered by the accepted metadata loss. An unrecognized `._` file is still listed and still makes the copy incomplete.
 - Tests now cover a forced kill and a failed write through the real command. Both already behaved safely.
 
-The change to `._` files was made after the exFAT command run and has been tested only on APFS, with a file made for the test. If macOS writes a different format on exFAT, such files are listed as before.
+The change to `._` files later passed on exFAT, with files that macOS created.
 
-An independent reviewer examined the copy command before the disk runs. Three [security reviews](m1-security-review.md) followed on the same day. Their findings were fixed or recorded; the fixes were tested but not independently reviewed, and have not run on exFAT or FAT32.
+An independent reviewer examined the copy command before the disk runs. Three [security reviews](m1-security-review.md) followed on the same day. Their findings were fixed or recorded; the fixes were tested but not independently reviewed. They passed on an exFAT image and have not run on FAT32.
 
 ## Known limits
 

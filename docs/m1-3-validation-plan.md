@@ -355,10 +355,18 @@ On 2026-12-23, `tools/m13_disk_run.py --command` ran the release build of `ports
 | Copy the folder back to the host | Contents matched; exit 3 | Contents matched; exit 0 |
 | Send SIGTERM during a 40 MiB file | Stopped, nothing left | Stopped, nothing left |
 
-**Copying back from exFAT is reported as incomplete.** macOS had created seven `._` files beside the copied items. The command listed each as not copied, so it exited 3 although every ordinary file arrived. The M1 review later changed this: recognized `._` files are counted and the copy exits 0. That change has not been run on exFAT.
+**Copying back from exFAT is reported as incomplete.** macOS had created seven `._` files beside the copied items. The command listed each as not copied, so it exited 3 although every ordinary file arrived. The M1 review later changed this: recognized `._` files are counted and the copy exits 0. That change passed on exFAT later the same day; see [the rerun](#exfat-rerun-after-the-security-fixes).
 
 The top folder had mode 0700 on exFAT and 0755 on APFS, and belonged to the user. These images were mounted inside a private folder, so a drive mounted normally may differ.
 
 An earlier exFAT run on the same day, at revision `ad61a89`, stopped at the first comparison. exFAT lists accented names in decomposed Unicode form, and the checking script compared them exactly. A read-only inspection found every expected entry, and the three files with known contents matched. The script now compares composed forms. The owner approved removing that image and running again.
 
 Detach and removal were verified for all three images, every archived record matched its digest, and no image remained attached. FAT32 was not run with the command. Neither was a physical drive, an unplugged drive or a power loss.
+
+## exFAT rerun after the security fixes
+
+On 2026-12-23, under its own owner approval, the same command check ran once on a new disposable exFAT image, at revision `2dbebfcd807cc441ef3a36a2ce240879fdad565c` with the program whose SHA-256 is `e5dfee1c7fbdc532296a070dab20cafdb873f9935816785512d61250d35ef81d`. macOS was 27.3, arm64.
+
+All five checks passed. Copies still work with the new step that removes inherited access rules, although this volume had no such rules to remove. Copying the folder back exited 0: the seven `._` files macOS had created were recognized and counted. The command also reported that it used the reserved commit. Detach and removal were verified, all archived records matched their digests, and no image remained attached.
+
+FAT32 was not rerun, and no physical drive has been tested.
