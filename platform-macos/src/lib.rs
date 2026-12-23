@@ -118,11 +118,13 @@ mod tests {
     }
 }
 
-// The restricted executor is reserved for a future authorized in-process caller.
+// Only `copy` may drive the executor for folders outside test fixtures.
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 mod copy_transaction;
 
+#[cfg(target_os = "macos")]
+pub mod copy;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 mod copy_orchestrator;

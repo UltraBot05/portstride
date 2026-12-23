@@ -1,6 +1,6 @@
 # M1.0: single-file copy contract
 
-Status: design for review, not implemented or evidence of copy support. M0's accepted scope is in [m0-acceptance-review.md](m0-acceptance-review.md). The original specifications remain authoritative. This contract applies to M1.1 on macOS; M1.2 and M1.3 are later gates.
+Status: the design that the copy engine follows. The owner approved a user-facing [`copy` command](copy.md) on 2026-12-23; [its differences from this design](#copy-command) are listed below. M0's accepted scope is in [m0-acceptance-review.md](m0-acceptance-review.md). The original specifications remain authoritative. This contract applies to M1.1 on macOS; M1.2 and M1.3 are later gates.
 
 ## Decisions
 
@@ -58,6 +58,16 @@ This is weaker than exclusive rename in two ways:
 - A crash or disconnect between steps 2 and 4 can leave an empty file with the final name. No resume or cleanup exists for it in M1.
 
 Inode numbers of empty exFAT files are provisional. The probe saw different numbers for different files, but this is not guaranteed, so another program's empty file might be mistaken for ours. A file with data is not.
+
+## Copy command
+
+`portstride copy` runs this transaction for each file in folders the user selects.
+
+- **Metadata acknowledgement** is the `--accept-metadata-loss` option. Without it the command refuses before looking at any path.
+- **Destination trust** is checked rather than acknowledged. The folder must belong to the user and have no group or other write permission. Its ancestors must belong to the user or root, and be writable by others only if sticky. ACLs are not examined, and the check means little on volumes that ignore ownership.
+- **Paths** are made canonical once, after refusing a selected symbolic link. The folders are then opened without following links, and their identities are checked before every item.
+- **Names** are no longer limited to an ASCII subset. The filesystem decides whether two names are equivalent, through exclusive creation and rename. Temporary-file names and `._` names are still refused as final names.
+- **Structured events, issue codes and JSON output** are not implemented for copying.
 
 ## Threat model and limits
 

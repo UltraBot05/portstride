@@ -1,7 +1,7 @@
-//! Sequential orchestration reserved for privately authorized disposable fixtures.
+//! Sequential orchestration of a planned job, for test fixtures and selected folders.
 use crate::{
     copy_transaction::{self, Authorization, AuthorizationRequest, MetadataPolicy, Request},
-    job_plan::{ItemKind, Plan, recheck_absent},
+    job_plan::{ItemKind, Plan, occupied, recheck_absent},
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags, Stat};
 use std::{
@@ -18,7 +18,7 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
-fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+pub(super) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     Ok(fs::open(path, DIR_FLAGS, Mode::empty())?)
 }
 fn id(stat: &Stat) -> (u64, u64) {
@@ -64,7 +64,7 @@ fn walk(
     Ok(dir)
 }
 #[derive(Debug)]
-enum Outcome {
+pub(super) enum Outcome {
     DirectoryCreated,
     DirectoryCreationUncertain { error: String },
     Committed(copy_transaction::Completed, bool, Option<String>),
@@ -88,10 +88,10 @@ fn mkdir_failure(error: rustix::io::Errno) -> Outcome {
     }
 }
 #[derive(Debug)]
-struct ItemResult {
+pub(super) struct ItemResult {
     source_path: Vec<OsString>,
-    path: Vec<OsString>,
-    outcome: Outcome,
+    pub(super) path: Vec<OsString>,
+    pub(super) outcome: Outcome,
 }
 #[derive(Debug)]
 enum JobState {
@@ -100,9 +100,9 @@ enum JobState {
     Cancelled,
 }
 #[derive(Debug)]
-struct JobResult {
+pub(super) struct JobResult {
     state: JobState,
-    outcomes: Vec<ItemResult>,
+    pub(super) outcomes: Vec<ItemResult>,
 }
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Summary {
@@ -165,7 +165,36 @@ impl JobResult {
             })
     }
 }
-// Only the fixture harness can create this capability. It does not grant general copy access.
+/// How a job finds its two roots again, and what it records while running.
+enum Roots {
+    /// A disposable test folder with `source`, `destination` and a ledger.
+    Fixture {
+        root: PathBuf,
+        fixture: OwnedFd,
+        manifest: File,
+    },
+    /// Folders the user selected. Both paths are canonical, so reopening them
+    /// without following links finds the same folders or fails.
+    Selected {
+        source_path: PathBuf,
+        destination_path: PathBuf,
+        destination_parent: OwnedFd,
+        destination_name: String,
+    },
+}
+/// Bytes of the current file, reported before each write and once it is committed.
+pub(super) struct ItemProgress {
+    pub(super) bytes: u64,
+    pub(super) finished: bool,
+}
+pub(super) struct Job {
+    roots: Roots,
+    source: OwnedFd,
+    destination: OwnedFd,
+    plan: Plan,
+    metadata: MetadataPolicy,
+}
+#[cfg(test)]
 struct FixtureJob {
     root: PathBuf,
     fixture: OwnedFd,
@@ -175,10 +204,100 @@ struct FixtureJob {
     plan: Plan,
     metadata: MetadataPolicy,
 }
+#[cfg(test)]
 impl FixtureJob {
+    fn run(self, cancel: &AtomicBool) -> JobResult {
+        self.run_with_hook(cancel, |_, _| Ok(()))
+    }
+    fn run_with_hook(
+        self,
+        cancel: &AtomicBool,
+        hook: impl FnMut(usize, &str) -> io::Result<()>,
+    ) -> JobResult {
+        Job {
+            roots: Roots::Fixture {
+                root: self.root,
+                fixture: self.fixture,
+                manifest: self.manifest,
+            },
+            source: self.source,
+            destination: self.destination,
+            plan: self.plan,
+            metadata: self.metadata,
+        }
+        .run_with_hook(cancel, hook, &mut |_| {})
+    }
+}
+/// The final component must be UTF-8 because the transaction reopens it by name.
+pub(super) fn folder_name(path: &Path) -> Option<(&Path, &str)> {
+    Some((path.parent()?, path.file_name()?.to_str()?))
+}
+impl Job {
+    /// Both paths must be canonical and name the already opened folders.
+    pub(super) fn selected(
+        source_path: PathBuf,
+        source: OwnedFd,
+        destination_path: PathBuf,
+        destination: OwnedFd,
+        plan: Plan,
+    ) -> io::Result<Self> {
+        let (parent, name) = folder_name(&destination_path)
+            .ok_or_else(|| io::Error::other("unsupported destination folder"))?;
+        Ok(Self {
+            roots: Roots::Selected {
+                source_path,
+                destination_parent: open_dir(parent)?,
+                destination_name: name.to_owned(),
+                destination_path,
+            },
+            source,
+            destination,
+            plan,
+            metadata: MetadataPolicy::BytesOnlyAcknowledged,
+        })
+    }
+    pub(super) fn plan(&self) -> &Plan {
+        &self.plan
+    }
+    fn destination_path(&self) -> PathBuf {
+        match &self.roots {
+            Roots::Fixture { root, .. } => root.join("destination"),
+            Roots::Selected {
+                destination_path, ..
+            } => destination_path.clone(),
+        }
+    }
+    fn destination_parent(&self) -> (&OwnedFd, &str) {
+        match &self.roots {
+            Roots::Fixture { fixture, .. } => (fixture, "destination"),
+            Roots::Selected {
+                destination_parent,
+                destination_name,
+                ..
+            } => (destination_parent, destination_name),
+        }
+    }
+    fn check_absent(&self, directory: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        match self.roots {
+            Roots::Fixture { .. } => {
+                recheck_absent(directory, name).map_err(|e| io::Error::other(format!("{e:?}")))
+            }
+            Roots::Selected { .. } if occupied(directory, name)? => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "an entry with this name already exists",
+            )),
+            Roots::Selected { .. } => Ok(()),
+        }
+    }
     fn check_manifest(&self) -> io::Result<()> {
-        let manifest = fs::fstat(&self.manifest)?;
-        let named = fs::statat(&self.fixture, "manifest.json", AtFlags::SYMLINK_NOFOLLOW)?;
+        let Roots::Fixture {
+            fixture, manifest, ..
+        } = &self.roots
+        else {
+            return Ok(());
+        };
+        let manifest = fs::fstat(manifest)?;
+        let named = fs::statat(fixture, "manifest.json", AtFlags::SYMLINK_NOFOLLOW)?;
         if fs::FileType::from_raw_mode(named.st_mode) != fs::FileType::RegularFile
             || id(&manifest) != id(&named)
             || manifest.st_nlink != 1
@@ -190,6 +309,9 @@ impl FixtureJob {
         Ok(())
     }
     fn record(&self, event: &str, path: &[OsString], stat: Option<&Stat>) -> io::Result<()> {
+        let Roots::Fixture { manifest, .. } = &self.roots else {
+            return Ok(());
+        };
         self.check_manifest()?;
         let path = path
             .iter()
@@ -200,40 +322,69 @@ impl FixtureJob {
             .map(|s| format!("[{},{}]", s.st_dev as u64, s.st_ino))
             .unwrap_or_else(|| "null".to_owned());
         writeln!(
-            &self.manifest,
+            &*manifest,
             "{{\"event\":\"{event}\",\"path\":\"{path}\",\"identity\":{identity}}}"
         )?;
-        self.manifest.sync_all()
+        manifest.sync_all()
     }
     fn check_roots(&self) -> io::Result<()> {
-        let named_root = open_dir(&self.root)?;
-        let held = fs::fstat(&self.fixture)?;
-        if id(&fs::fstat(&named_root)?) != id(&held)
-            || held.st_uid != rustix::process::geteuid().as_raw()
-            || held.st_mode & 0o077 != 0
-        {
-            return Err(io::Error::other("fixture changed or is not private"));
+        match &self.roots {
+            Roots::Fixture { root, fixture, .. } => {
+                let named_root = open_dir(root)?;
+                let held = fs::fstat(fixture)?;
+                if id(&fs::fstat(&named_root)?) != id(&held)
+                    || held.st_uid != rustix::process::geteuid().as_raw()
+                    || held.st_mode & 0o077 != 0
+                {
+                    return Err(io::Error::other("fixture changed or is not private"));
+                }
+                checked_dir(fixture, OsStr::new("source"), self.plan.source_root())?;
+                checked_dir(
+                    fixture,
+                    OsStr::new("destination"),
+                    self.plan.destination_root(),
+                )?;
+            }
+            Roots::Selected {
+                source_path,
+                destination_path,
+                ..
+            } => {
+                for (path, expected) in [
+                    (source_path, self.plan.source_root()),
+                    (destination_path, self.plan.destination_root()),
+                ] {
+                    if id(&fs::fstat(open_dir(path)?)?) != id(expected) {
+                        return Err(io::Error::other("a selected folder was moved or replaced"));
+                    }
+                }
+            }
         }
-        checked_dir(&self.fixture, OsStr::new("source"), self.plan.source_root())?;
-        checked_dir(
-            &self.fixture,
-            OsStr::new("destination"),
-            self.plan.destination_root(),
-        )?;
-        if !source_same(&fs::fstat(&self.source)?, self.plan.source_root())
+        let source = fs::fstat(&self.source)?;
+        let source_unchanged = if self.plan.source_root_is_parent() {
+            id(&source) == id(self.plan.source_root())
+        } else {
+            source_same(&source, self.plan.source_root())
+        };
+        if !source_unchanged
             || id(&fs::fstat(&self.destination)?) != id(self.plan.destination_root())
         {
             return Err(io::Error::other("job root changed"));
         }
         Ok(())
     }
-    fn run(self, cancel: &AtomicBool) -> JobResult {
-        self.run_with_hook(cancel, |_, _| Ok(()))
+    pub(super) fn run(
+        self,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(ItemProgress),
+    ) -> JobResult {
+        self.run_with_hook(cancel, |_, _| Ok(()), progress)
     }
     fn run_with_hook(
         self,
         cancel: &AtomicBool,
         mut hook: impl FnMut(usize, &str) -> io::Result<()>,
+        progress: &mut dyn FnMut(ItemProgress),
     ) -> JobResult {
         let state = if matches!(self.metadata, MetadataPolicy::Declined) {
             JobState::Rejected {
@@ -330,8 +481,8 @@ impl FixtureJob {
                 }
                 let dest_parent = walk(&self.destination, parents, &dest_dirs, false)
                     .map_err(|e| ("destination directory", e.to_string()))?;
-                recheck_absent(&dest_parent, name)
-                    .map_err(|e| ("destination mapping", format!("{e:?}")))?;
+                self.check_absent(&dest_parent, name)
+                    .map_err(|e| ("destination mapping", e.to_string()))?;
                 if item.kind() == ItemKind::Directory {
                     self.record("mkdir_attempt", item.path(), None)
                         .map_err(|e| ("fixture ledger", e.to_string()))?;
@@ -354,10 +505,10 @@ impl FixtureJob {
                         }
                     };
                     if created.st_uid != rustix::process::geteuid().as_raw()
-                        || created.st_mode & 0o077 != 0
+                        || created.st_mode & 0o022 != 0
                     {
                         return Ok(Outcome::DirectoryCreationUncertain {
-                            error: "directory is not private".into(),
+                            error: "other users can write to the new folder".into(),
                         });
                     }
                     if let Err(error) = checked_dir(&dest_parent, name, &created) {
@@ -393,15 +544,16 @@ impl FixtureJob {
                 }
                 let dest_path = parents
                     .iter()
-                    .fold(self.root.join("destination"), |path, part| path.join(part));
+                    .fold(self.destination_path(), |path, part| path.join(part));
+                let (root_parent, root_name) = self.destination_parent();
                 let component = if let Some(last) = parents.last() {
                     last.to_str()
                         .ok_or(("destination", "invalid component".into()))?
                 } else {
-                    "destination"
+                    root_name
                 };
                 let grandparent = if parents.is_empty() {
-                    fs::openat(&self.fixture, ".", DIR_FLAGS, Mode::empty())
+                    fs::openat(root_parent, ".", DIR_FLAGS, Mode::empty())
                         .map_err(|e| ("destination", e.to_string()))?
                 } else {
                     walk(
@@ -442,6 +594,14 @@ impl FixtureJob {
                     &mut |phase, stage_file| {
                         let observation: io::Result<()> = (|| {
                             hook(index, phase)?;
+                            if phase == "before_write" {
+                                let bytes = u64::try_from(fs::fstat(stage_file)?.st_size)
+                                    .unwrap_or_default();
+                                progress(ItemProgress {
+                                    bytes,
+                                    finished: false,
+                                });
+                            }
                             if matches!(phase, "stage_created" | "reserved" | "committed") {
                                 let identity = fs::fstat(stage_file)?;
                                 let mut ledger_path = parents.to_vec();
@@ -457,8 +617,7 @@ impl FixtureJob {
                                 walk(&self.source, source_parents, &source_dirs, true)?;
                                 let current_destination =
                                     walk(&self.destination, parents, &dest_dirs, false)?;
-                                recheck_absent(&current_destination, name)
-                                    .map_err(|e| io::Error::other(format!("{e:?}")))?;
+                                self.check_absent(&current_destination, name)?;
                             }
                             Ok(())
                         })();
@@ -498,6 +657,12 @@ impl FixtureJob {
                     | Outcome::Cancelled
             ) {
                 stopped = true;
+            }
+            if let Outcome::Committed(done, ..) = &outcome {
+                progress(ItemProgress {
+                    bytes: done.progress.verified,
+                    finished: true,
+                });
             }
             outcomes.push(ItemResult {
                 source_path: item.source_path().to_vec(),

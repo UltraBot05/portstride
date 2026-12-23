@@ -1,5 +1,8 @@
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
+#[cfg(target_os = "macos")]
+mod copy;
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -11,10 +14,13 @@ fn main() -> ExitCode {
 }
 fn run() -> Result<ExitCode, String> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("inspect")) {
-        return Err(
-            "Usage: portstride inspect <source>... --destination <directory> [--json]".into(),
-        );
+    let command = args.next();
+    #[cfg(target_os = "macos")]
+    if command.as_deref() == Some(std::ffi::OsStr::new("copy")) {
+        return copy::run(args);
+    }
+    if command.as_deref() != Some(std::ffi::OsStr::new("inspect")) {
+        return Err("Usage:\n  portstride inspect <source>... --destination <directory> [--json]\n  portstride copy <file or folder>... --destination <folder> --accept-metadata-loss".into());
     }
     let mut sources = Vec::<PathBuf>::new();
     let mut dest: Option<OsString> = None;

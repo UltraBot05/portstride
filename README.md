@@ -2,7 +2,7 @@
 
 Portstride is a file-transfer app in development for macOS, with Windows planned later. The goal is to check a copy before it starts, pick a suitable strategy for the files and drives involved, and verify the result without ever silently overwriting or skipping anything.
 
-**It is not ready to use for copying files.** The only user-facing command today is `inspect`, which is read-only. The copy engine exists, but only the test suite can run it.
+**It is at an early stage.** It has two commands: `inspect`, which is read-only, and `copy`, which is new, copies file contents only, and has not been tested on physical external drives. Keep your originals.
 
 ## Status
 
@@ -15,9 +15,9 @@ Portstride is a file-transfer app in development for macOS, with Windows planned
 | M4 to M6 Native macOS app | Not started |
 | M7 to M8 Native Windows app | Not started |
 
-In M1, single-file and multi-file sequential copying work in tests. Each copy goes to a temporary file, is read back and checked with SHA-256, and is then renamed into place without replacing an existing file. Volumes such as exFAT need a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit). Only file contents are copied; permissions, dates, extended attributes and ACLs are not preserved yet.
+In M1, files and folders are copied one at a time. Each copy goes to a temporary file, is read back and checked with SHA-256, and is then renamed into place without replacing an existing file. Volumes such as exFAT need a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit). Only file contents are copied; permissions, dates, extended attributes and ACLs are not preserved yet.
 
-Real-volume results, using disposable disk images:
+Results for the copy engine on real volumes, using disposable disk images:
 
 | Filesystem | Copy tests |
 | --- | --- |
@@ -38,12 +38,20 @@ cargo run -p portstride -- inspect /path/to/source --destination /path/to/direct
 
 It reports what it found and any known problems, such as a file too large for a FAT32 drive or a name that already exists. Add `--json` for a machine-readable report. A clean result does not guarantee that a later copy will succeed. See [the inspect reference](docs/inspect.md) for exit codes, the report format and known limitations.
 
+## Copy files
+
+```sh
+cargo run --release -p portstride -- copy /path/to/folder --destination /path/to/directory --accept-metadata-loss
+```
+
+It checks for problems before writing, never overwrites an existing file, and lists anything it did not copy. It is much slower than `cp`, because it flushes and verifies every file. Read [the copy reference](docs/copy.md) before using it.
+
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
 | `engine/` | Portable Rust inspection engine |
-| `platform-macos/` | macOS filesystem probe and the internal copy engine |
+| `platform-macos/` | macOS filesystem probe and the copy engine |
 | `cli/` | The `portstride` command and the scanner harness |
 | `tools/` | Python scripts that run the real-volume tests on disposable images |
 | `docs/` | Test evidence, design contracts and validation plans |

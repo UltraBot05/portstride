@@ -1,0 +1,355 @@
+#![cfg(target_os = "macos")]
+#[path = "../../test-support/fixture.rs"]
+mod test_fixture;
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+use test_fixture::fixture;
+
+fn setup() -> (PathBuf, PathBuf, PathBuf) {
+    let root = fixture();
+    let (source, destination) = (root.join("from"), root.join("to"));
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    // An ordinary folder, readable by others, as real destinations are.
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
+    (root, source, destination)
+}
+fn command(sources: &[&Path], destination: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_portstride"));
+    command
+        .arg("copy")
+        .args(sources)
+        .arg("--destination")
+        .arg(destination);
+    command
+}
+fn copy(sources: &[&Path], destination: &Path) -> Output {
+    command(sources, destination)
+        .arg("--accept-metadata-loss")
+        .output()
+        .unwrap()
+}
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+fn entries(directory: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn copies_ordinary_files_and_folders() {
+    let (_, source, destination) = setup();
+    let folder = source.join("My Photos");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(folder.join("empty folder")).unwrap();
+    let names = [
+        "Résumé (final).txt",
+        ".hidden",
+        "日本語.txt",
+        "a & b's.txt",
+        "UPPER",
+    ];
+    for name in names {
+        fs::write(folder.join(name), name).unwrap();
+    }
+    for i in 0..100 {
+        fs::create_dir(folder.join(format!("day {i}"))).unwrap();
+        fs::write(folder.join(format!("day {i}/note")), [i]).unwrap();
+    }
+    let single = source.join("single file.bin");
+    fs::write(&single, vec![7; 3_000_000]).unwrap();
+    let output = copy(&[&folder, &single], &destination);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        text(&output).contains("106 files copied"),
+        "{}",
+        text(&output)
+    );
+    let copied = destination.join("My Photos");
+    for name in names {
+        assert_eq!(fs::read(copied.join(name)).unwrap(), name.as_bytes());
+        assert_eq!(fs::read(folder.join(name)).unwrap(), name.as_bytes());
+    }
+    for i in 0..100 {
+        assert_eq!(fs::read(copied.join(format!("day {i}/note"))).unwrap(), [i]);
+    }
+    assert!(copied.join("empty folder").is_dir());
+    assert_eq!(
+        fs::read(destination.join("single file.bin")).unwrap(),
+        fs::read(&single).unwrap()
+    );
+    assert_eq!(entries(&destination), ["My Photos", "single file.bin"]);
+}
+
+#[test]
+fn requires_explicit_acceptance_of_metadata_loss() {
+    let (_, source, destination) = setup();
+    fs::write(source.join("file"), b"data").unwrap();
+    let output = command(&[&source.join("file")], &destination)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output).contains("--accept-metadata-loss"));
+    assert!(entries(&destination).is_empty());
+}
+
+#[test]
+fn any_existing_name_stops_everything_before_the_first_write() {
+    let (_, source, destination) = setup();
+    for name in ["a", "Report"] {
+        fs::write(source.join(name), name).unwrap();
+    }
+    fs::write(destination.join("Report"), b"keep").unwrap();
+    let output = copy(&[&source.join("a"), &source.join("Report")], &destination);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(text(&output).contains("Report"));
+    assert_eq!(entries(&destination), ["Report"]);
+    assert_eq!(fs::read(destination.join("Report")).unwrap(), b"keep");
+}
+
+#[test]
+fn links_inside_a_folder_are_listed_and_the_rest_is_copied() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("file"), b"data").unwrap();
+    symlink("file", folder.join("shortcut")).unwrap();
+    fs::write(folder.join("twin"), b"twin").unwrap();
+    fs::hard_link(folder.join("twin"), folder.join("twin2")).unwrap();
+    let output = copy(&[&folder], &destination);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    for name in ["shortcut", "twin", "twin2"] {
+        assert!(text(&output).contains(&format!("folder/{name}")));
+    }
+    assert_eq!(entries(&destination.join("folder")), ["file"]);
+}
+
+#[test]
+fn refusals_before_writing() {
+    let (root, source, destination) = setup();
+    fs::write(source.join("file"), b"data").unwrap();
+    symlink("file", source.join("link")).unwrap();
+    fs::create_dir_all(source.join("outer/inner")).unwrap();
+    fs::create_dir(root.join("other")).unwrap();
+    fs::write(root.join("other/FILE"), b"other").unwrap();
+    fs::create_dir(source.join("odd")).unwrap();
+    fs::write(source.join("odd/bad\u{1b}[2J"), b"x").unwrap();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let file = source.join("file");
+    let cases: Vec<(&str, Vec<PathBuf>, PathBuf)> = vec![
+        ("link", vec![source.join("link")], destination.clone()),
+        (
+            "inside",
+            vec![source.join("outer")],
+            source.join("outer/inner"),
+        ),
+        (
+            "same name",
+            vec![file.clone(), root.join("other/FILE")],
+            destination.clone(),
+        ),
+        ("name", vec![source.join("odd")], destination.clone()),
+        ("other users", vec![file.clone()], shared.clone()),
+        ("missing", vec![source.join("missing")], destination.clone()),
+        ("nowhere", vec![file.clone()], root.join("nowhere")),
+    ];
+    for (expected, sources, target) in cases {
+        let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+        let output = copy(&sources, &target);
+        let message = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{expected}: {message}");
+        assert!(message.contains(expected), "{expected}: {message}");
+        assert!(
+            !message.contains('\u{1b}'),
+            "control characters must be escaped"
+        );
+        assert!(message.contains("Nothing was copied"), "{message}");
+    }
+    assert!(entries(&destination).is_empty());
+    assert!(entries(&shared).is_empty());
+}
+
+#[test]
+fn unreadable_file_stops_and_reports_the_rest() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(folder.join(name), name).unwrap();
+    }
+    fs::set_permissions(folder.join("b"), fs::Permissions::from_mode(0o000)).unwrap();
+    let output = copy(&[&folder], &destination);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    assert!(text(&output).contains("folder/b"));
+    assert!(text(&output).contains("folder/c"));
+    assert_eq!(entries(&destination.join("folder")), ["a"]);
+}
+
+#[test]
+fn interrupt_stops_safely() {
+    let (_, source, destination) = setup();
+    let big = source.join("big");
+    fs::File::create(&big).unwrap().set_len(1 << 30).unwrap();
+    let mut child = command(&[&big], &destination)
+        .arg("--accept-metadata-loss")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while entries(&destination).is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "copy never began"
+        );
+        assert!(child.try_wait().unwrap().is_none(), "copy ended early");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    assert!(text(&output).contains("Stopped"), "{}", text(&output));
+    assert!(entries(&destination).is_empty());
+    assert_eq!(fs::metadata(&big).unwrap().len(), 1 << 30);
+}
+
+fn shell(script: &str, sources: &[PathBuf], destination: &Path) -> Output {
+    Command::new("/bin/sh")
+        .args(["-c", script, "sh", env!("CARGO_BIN_EXE_portstride"), "copy"])
+        .args(sources)
+        .arg("--accept-metadata-loss")
+        .arg("--destination")
+        .arg(destination)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn many_sources_work_with_few_open_files() {
+    let (_, source, destination) = setup();
+    let sources: Vec<PathBuf> = (0..120).map(|i| source.join(format!("f{i}"))).collect();
+    for path in &sources {
+        fs::write(path, b"x").unwrap();
+    }
+    let output = shell("ulimit -n 40; exec \"$@\"", &sources, &destination);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(entries(&destination).len(), 120);
+}
+
+#[test]
+fn closed_output_does_not_abort_the_copy() {
+    let (_, source, destination) = setup();
+    let file = source.join("file");
+    fs::write(&file, b"data").unwrap();
+    // Both streams go to a pipe whose reader has already exited.
+    let script = "{ sleep 0.3; \"$@\" 2>&1; echo $? > \"$PORTSTRIDE_TEST_CODE\"; } | /usr/bin/true";
+    let code = source.join("code");
+    Command::new("/bin/sh")
+        .env("PORTSTRIDE_TEST_CODE", &code)
+        .args(["-c", script, "sh", env!("CARGO_BIN_EXE_portstride"), "copy"])
+        .arg(&file)
+        .arg("--accept-metadata-loss")
+        .arg("--destination")
+        .arg(&destination)
+        .status()
+        .unwrap();
+    assert_eq!(fs::read_to_string(code).unwrap().trim(), "0");
+    assert_eq!(entries(&destination), ["file"]);
+}
+
+#[test]
+fn inherited_ignored_hangup_stays_ignored() {
+    let (_, source, destination) = setup();
+    let big = source.join("big");
+    fs::File::create(&big)
+        .unwrap()
+        .set_len(48 * 1024 * 1024)
+        .unwrap();
+    let script = "trap '' HUP; \"$@\" & p=$!; \
+        while [ -z \"$(ls -A \"$PORTSTRIDE_TEST_TO\")\" ]; do sleep 0.01; done; \
+        kill -HUP $p; wait $p";
+    let output = Command::new("/bin/sh")
+        .env("PORTSTRIDE_TEST_TO", &destination)
+        .args(["-c", script, "sh", env!("CARGO_BIN_EXE_portstride"), "copy"])
+        .arg(&big)
+        .arg("--accept-metadata-loss")
+        .arg("--destination")
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(entries(&destination), ["big"]);
+}
+
+#[test]
+fn folder_icons_are_listed_and_long_unicode_names_are_copied() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("Icon\r"), b"").unwrap();
+    let long = "日".repeat(100);
+    fs::write(folder.join(&long), b"long").unwrap();
+    let output = copy(&[&folder], &destination);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    assert!(text(&output).contains("folder icon"), "{}", text(&output));
+    assert!(!text(&output).contains("Stopped"), "{}", text(&output));
+    assert_eq!(entries(&destination.join("folder")), [long]);
+}
+
+#[test]
+fn paths_too_long_for_the_destination_are_refused_first() {
+    let (_, source, destination) = setup();
+    let part = "n".repeat(120);
+    // Short enough to exist at the source, too long below a deep destination.
+    let mut deep = source.join("top");
+    fs::create_dir(&deep).unwrap();
+    while deep.as_os_str().len() + part.len() + 1 < 1000 {
+        deep.push(&part);
+        fs::create_dir(&deep).unwrap();
+    }
+    let mut target = destination.clone();
+    for _ in 0..3 {
+        target.push(&part);
+        fs::create_dir(&target).unwrap();
+    }
+    let output = copy(&[&source.join("top")], &target);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(text(&output).contains("too long"), "{}", text(&output));
+    assert!(entries(&target).is_empty());
+}
+
+#[test]
+fn partial_folders_are_pointed_out() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a"), b"a").unwrap();
+    fs::set_permissions(folder.join("a"), fs::Permissions::from_mode(0o000)).unwrap();
+    let output = copy(&[&folder], &destination);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(text(&output).contains("remain in the destination"));
+    assert!(text(&output).contains("Portstride did not change the source"));
+}

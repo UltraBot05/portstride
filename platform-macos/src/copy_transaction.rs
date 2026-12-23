@@ -5,7 +5,8 @@
 //! mount changes and hostile name equivalence. The selected source descriptor
 //! must be the user's intended file. Identity checks detect observed changes; they
 //! do not establish those assumptions or sandbox hostile code in this process.
-//! Final names use a conservative ASCII subset disjoint from staging names.
+//! Final names are disjoint from staging names. Planning decides which other names
+//! are acceptable; the filesystem's own refusal decides equivalent names at commit.
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use sha2::{Digest, Sha256};
 use std::{
@@ -309,13 +310,15 @@ pub(super) fn valid_name(name: &std::ffi::OsStr) -> bool {
         && !bytes.contains(&0)
 }
 
-// Keep final names disjoint from the dot-prefixed ASCII staging namespace.
+const STAGE_PREFIX: &str = ".portstride-";
+// Keep final names out of the staging namespace and away from other files' `._` metadata.
 fn valid_final_name(name: &std::ffi::OsStr) -> bool {
     let bytes = name.as_bytes();
-    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    valid_name(name)
+        && !bytes.starts_with(b"._")
+        && !bytes
+            .get(..STAGE_PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(STAGE_PREFIX.as_bytes()))
 }
 
 fn check_fixture(fixture: &Authorization<'_>) -> io::Result<()> {
@@ -325,9 +328,11 @@ fn check_fixture(fixture: &Authorization<'_>) -> io::Result<()> {
         || held.st_dev != named.st_dev
         || held.st_ino != named.st_ino
         || held.st_uid != rustix::process::geteuid().as_raw()
-        || held.st_mode & 0o077 != 0
+        || held.st_mode & 0o022 != 0
     {
-        return Err(io::Error::other("fixture directory changed"));
+        return Err(io::Error::other(
+            "destination directory changed or is not trusted",
+        ));
     }
     Ok(())
 }
@@ -441,7 +446,7 @@ pub(super) fn copy_with_hook(
     cancel: &std::sync::atomic::AtomicBool,
     hook: &mut impl FnMut(&str, &File) -> io::Result<()>,
 ) -> Result<Completed, CopyFailure> {
-    let stage_suffix = request.stage.strip_prefix(".portstride-");
+    let stage_suffix = request.stage.strip_prefix(STAGE_PREFIX);
     let valid_stage = stage_suffix.is_some_and(|suffix| {
         suffix.len() == 32
             && suffix

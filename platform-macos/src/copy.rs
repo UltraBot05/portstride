@@ -1,0 +1,445 @@
+//! Copy selected files and folders into one destination folder.
+//!
+//! [`prepare`] checks everything it can without writing. Running the prepared copy
+//! then commits verified files one at a time and stops at the first failure. Only
+//! file contents are copied. Nothing is overwritten, moved or deleted, except the
+//! copier's own temporary files.
+use crate::{
+    copy_orchestrator::{ItemResult, Job, Outcome, folder_name, open_dir},
+    copy_transaction::{CommitState, CopyFailure, ReservationDisposition, StageDisposition},
+    job_plan::{ItemKind, NameBehavior, Plan, PlanError, UnsupportedKind, plan_selection},
+};
+use portstride_engine::Capabilities;
+use rustix::fs;
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Why a copy was refused. Nothing has been written.
+#[derive(Debug)]
+pub struct Refusal {
+    pub path: PathBuf,
+    pub reason: String,
+}
+fn refuse(path: impl Into<PathBuf>, reason: impl Into<String>) -> Refusal {
+    Refusal {
+        path: path.into(),
+        reason: reason.into(),
+    }
+}
+
+/// The caller's explicit acceptance that dates, permissions, ACLs, extended
+/// attributes and other metadata are not copied.
+pub struct MetadataLossAccepted;
+
+pub struct Prepared {
+    destination: PathBuf,
+    /// Each selection's parent folder and plan. Folders are reopened, and their
+    /// identity checked again, when its turn comes, so few files stay open.
+    selections: Vec<(PathBuf, Plan)>,
+    pub files: usize,
+    pub bytes: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub files_done: usize,
+    pub bytes_done: u64,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Status {
+    Copied {
+        bytes: u64,
+    },
+    FolderCreated,
+    /// Not a regular file or folder; the reason says what it is.
+    NotCopied(&'static str),
+    Failed(String),
+    Cancelled,
+    NotAttempted,
+}
+#[derive(Debug)]
+pub struct Item {
+    /// Relative to the destination folder.
+    pub path: PathBuf,
+    pub status: Status,
+    /// Anything the copier may have left behind that needs attention.
+    pub residue: Option<String>,
+}
+#[derive(Debug)]
+pub struct Report {
+    pub items: Vec<Item>,
+}
+impl Report {
+    pub fn copied(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| matches!(item.status, Status::Copied { .. }))
+            .count()
+    }
+    /// Every planned file and folder was copied, and nothing was left behind.
+    pub fn complete(&self) -> bool {
+        self.items.iter().all(|item| {
+            item.residue.is_none()
+                && matches!(item.status, Status::Copied { .. } | Status::FolderCreated)
+        })
+    }
+}
+
+fn unsupported(kind: UnsupportedKind) -> &'static str {
+    match kind {
+        UnsupportedKind::Symlink => "symbolic link",
+        UnsupportedKind::HardLink => "file with several hard links",
+        UnsupportedKind::Special => "not a regular file or folder",
+        UnsupportedKind::SelectedDirectory => "folder",
+        UnsupportedKind::AppleDouble => "macOS metadata file for another file",
+        UnsupportedKind::FolderIcon => "macOS folder icon",
+    }
+}
+fn join(parts: &[OsString]) -> PathBuf {
+    parts.iter().collect()
+}
+fn plan_refusal(parent: &Path, selected: &Path, error: PlanError) -> Refusal {
+    match error {
+        PlanError::NameNotAllowed(path) => refuse(
+            parent.join(join(&path)),
+            "this name cannot be copied safely to the destination",
+        ),
+        PlanError::CrossesVolume(path) => refuse(
+            parent.join(join(&path)),
+            "this folder is on another volume; select it separately",
+        ),
+        PlanError::EntryIo { path, phase, error } => {
+            refuse(parent.join(join(&path)), format!("{phase}: {error}"))
+        }
+        PlanError::SelectedUnsupported(kind) => {
+            refuse(selected, format!("cannot copy a {}", unsupported(kind)))
+        }
+        PlanError::Collision => refuse(
+            selected,
+            "its name already exists in the destination, or two names inside it differ only by case",
+        ),
+        PlanError::DestinationInsideSource => {
+            refuse(selected, "the destination is inside this folder")
+        }
+        PlanError::LimitExceeded => refuse(
+            selected,
+            "more than 100,000 items or 64 nested folders in one selection",
+        ),
+        PlanError::DirectoryAlias => refuse(selected, "it changed while it was being checked"),
+        PlanError::Io(error) => refuse(selected, error.to_string()),
+        PlanError::UnsupportedName | PlanError::UnknownNameBehavior => {
+            refuse(selected, "unsupported name")
+        }
+    }
+}
+
+// Mode bits do not cover ACLs; the documentation states that limit.
+fn check_destination(path: &Path) -> Result<(), Refusal> {
+    let user = rustix::process::geteuid().as_raw();
+    for (depth, folder) in path.ancestors().enumerate() {
+        let metadata =
+            std::fs::symlink_metadata(folder).map_err(|error| refuse(folder, error.to_string()))?;
+        let shared = metadata.mode() & 0o022 != 0;
+        let sticky = metadata.mode() & 0o1000 != 0;
+        if !metadata.is_dir() {
+            return Err(refuse(folder, "the destination is not a folder"));
+        }
+        if depth == 0 && (metadata.uid() != user || shared) {
+            return Err(refuse(
+                folder,
+                "the destination must belong to you and not be writable by other users",
+            ));
+        }
+        if depth > 0 && ((metadata.uid() != user && metadata.uid() != 0) || (shared && !sticky)) {
+            return Err(refuse(
+                folder,
+                "other users can replace folders here, which is unsafe for the destination",
+            ));
+        }
+    }
+    Ok(())
+}
+fn check_space(
+    files: &[(PathBuf, u64)],
+    destination: &Path,
+    capabilities: &Capabilities,
+) -> Result<u64, Refusal> {
+    let mut total = 0u64;
+    for (path, bytes) in files {
+        if capabilities.max_file_bytes.is_some_and(|max| *bytes > max) {
+            return Err(refuse(
+                path,
+                format!("{bytes} bytes is more than one file can hold on this destination"),
+            ));
+        }
+        total = total
+            .checked_add(*bytes)
+            .ok_or_else(|| refuse(path, "the total size is too large"))?;
+    }
+    match capabilities.available_bytes {
+        Some(free) if total > free => Err(refuse(
+            destination,
+            format!("not enough free space: {total} bytes needed, {free} available"),
+        )),
+        _ => Ok(total),
+    }
+}
+
+/// Check a copy without writing anything.
+pub fn prepare(sources: &[PathBuf], destination: &Path) -> Result<Prepared, Refusal> {
+    let requested = destination;
+    let destination = std::fs::canonicalize(requested)
+        .map_err(|error| refuse(requested, format!("cannot open the destination: {error}")))?;
+    if folder_name(&destination).is_none() {
+        return Err(refuse(destination, "this destination is not supported"));
+    }
+    check_destination(&destination)?;
+    let open = |path: &Path| open_dir(path).map_err(|error| refuse(path, error.to_string()));
+    let folder = open(&destination)?;
+    let held = fs::fstat(&folder).map_err(|error| refuse(&destination, error.to_string()))?;
+    let capabilities = crate::probe(&destination);
+    if capabilities.probe_identity != Some((held.st_dev as u64, held.st_ino)) {
+        return Err(refuse(
+            destination,
+            "the destination could not be identified",
+        ));
+    }
+    if capabilities.writable != Some(true) || capabilities.mount_read_only != Some(false) {
+        return Err(refuse(
+            destination,
+            "the destination is not known to be writable",
+        ));
+    }
+    let behavior = match capabilities.filesystem.as_deref() {
+        Some("apfs") => NameBehavior::AnyPrintable,
+        _ => NameBehavior::Portable,
+    };
+    let mut names = BTreeSet::new();
+    let (mut selections, mut files) = (Vec::new(), Vec::new());
+    for source in sources {
+        let metadata =
+            std::fs::symlink_metadata(source).map_err(|error| refuse(source, error.to_string()))?;
+        if metadata.is_symlink() {
+            return Err(refuse(source, "cannot copy a symbolic link"));
+        }
+        let path =
+            std::fs::canonicalize(source).map_err(|error| refuse(source, error.to_string()))?;
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(refuse(source, "cannot copy the top of the filesystem"));
+        };
+        if !names.insert(name.to_string_lossy().to_lowercase()) {
+            return Err(refuse(source, "another selection has the same name"));
+        }
+        let source_folder = open(parent)?;
+        let plan = plan_selection(&source_folder, name, &folder, behavior)
+            .map_err(|error| plan_refusal(parent, source, error))?;
+        files.extend(
+            plan.items()
+                .iter()
+                .filter(|item| item.kind() == ItemKind::File)
+                .map(|item| {
+                    let bytes = u64::try_from(item.stat().st_size).unwrap_or(u64::MAX);
+                    (parent.join(join(item.path())), bytes)
+                }),
+        );
+        // The copier reopens folders by full path, which the system limits.
+        let longest = plan
+            .items()
+            .iter()
+            .map(|item| join(item.path()))
+            .find(|item| {
+                destination.as_os_str().len() + 1 + item.as_os_str().len()
+                    >= libc::PATH_MAX as usize
+            });
+        if let Some(item) = longest {
+            return Err(refuse(
+                parent.join(item),
+                "its path would be too long in the destination",
+            ));
+        }
+        selections.push((parent.to_path_buf(), plan));
+    }
+    let bytes = check_space(&files, &destination, &capabilities)?;
+    Ok(Prepared {
+        destination,
+        selections,
+        files: files.len(),
+        bytes,
+    })
+}
+
+fn residue(failure: &CopyFailure) -> Option<String> {
+    let mut notes = Vec::new();
+    if failure.commit == CommitState::Unknown {
+        notes.push(
+            "the result is uncertain: check whether this file exists and is complete before using it",
+        );
+    }
+    if !matches!(
+        failure.staging,
+        StageDisposition::NotCreated | StageDisposition::Removed
+    ) {
+        notes.push("a temporary file named .portstride-… may remain beside it");
+    }
+    match failure.reservation {
+        ReservationDisposition::NotCreated | ReservationDisposition::Removed => {}
+        ReservationDisposition::LeftInPlace | ReservationDisposition::Unknown => {
+            notes.push("an empty file with this name may remain; it is not a copy");
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+fn describe(result: ItemResult) -> Item {
+    let mut left = None;
+    let status = match result.outcome {
+        Outcome::DirectoryCreated => Status::FolderCreated,
+        Outcome::Committed(done, ..) => Status::Copied {
+            bytes: done.progress.verified,
+        },
+        Outcome::Unsupported(kind) => Status::NotCopied(unsupported(kind)),
+        Outcome::DirectoryCreationUncertain { error } => {
+            left = Some("a folder with this name may have been created".to_owned());
+            Status::Failed(error)
+        }
+        Outcome::Failed { phase, error } => Status::Failed(format!("{phase}: {error}")),
+        Outcome::TransactionFailed(failure) => {
+            left = residue(&failure);
+            Status::Failed(failure.cause.to_string())
+        }
+        Outcome::CancelledTransaction(failure) => {
+            left = residue(&failure);
+            Status::Cancelled
+        }
+        Outcome::Cancelled => Status::Cancelled,
+        Outcome::NotAttempted => Status::NotAttempted,
+    };
+    Item {
+        path: join(&result.path),
+        status,
+        residue: left,
+    }
+}
+
+fn untouched(plan: &Plan) -> Vec<Item> {
+    plan.items()
+        .iter()
+        .map(|item| Item {
+            path: join(item.path()),
+            status: Status::NotAttempted,
+            residue: None,
+        })
+        .collect()
+}
+
+impl Prepared {
+    /// Copy sequentially. Setting `cancel` stops before the next commit.
+    pub fn run(
+        self,
+        _: MetadataLossAccepted,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Report {
+        let mut items: Vec<Item> = Vec::new();
+        let mut done = Progress {
+            files_done: 0,
+            bytes_done: 0,
+        };
+        let mut stopped = false;
+        for (parent, plan) in self.selections {
+            if stopped {
+                items.extend(untouched(&plan));
+                continue;
+            }
+            let mut unopened = untouched(&plan);
+            let job = open_dir(&parent).and_then(|source| {
+                let destination = open_dir(&self.destination)?;
+                Job::selected(parent, source, self.destination.clone(), destination, plan)
+            });
+            let job = match job {
+                Ok(job) => job,
+                Err(error) => {
+                    if let Some(first) = unopened.first_mut() {
+                        first.status = Status::Failed(format!("open folders: {error}"));
+                    }
+                    items.extend(unopened);
+                    stopped = true;
+                    continue;
+                }
+            };
+            let result = job.run(cancel, &mut |item| {
+                progress(Progress {
+                    files_done: done.files_done,
+                    bytes_done: done.bytes_done + item.bytes,
+                });
+                if item.finished {
+                    done.files_done += 1;
+                    done.bytes_done += item.bytes;
+                }
+            });
+            let before = items.len();
+            items.extend(result.outcomes.into_iter().map(describe));
+            stopped = items[before..].iter().any(|item| {
+                matches!(
+                    item.status,
+                    Status::Failed(_) | Status::Cancelled | Status::NotAttempted
+                )
+            });
+        }
+        Report { items }
+    }
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+extern "C" fn interrupted(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+/// Turn Ctrl-C, termination and hang-up into a flag, so a copy can remove its
+/// temporary file before the process ends. A signal the parent chose to ignore,
+/// as `nohup` does, stays ignored.
+pub fn cancel_on_interrupt() -> io::Result<&'static AtomicBool> {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: an all-zero sigaction is valid, and the handler only stores to
+        // an atomic, which is async-signal-safe.
+        let result = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+                && action.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            action = std::mem::zeroed();
+            action.sa_sigaction = interrupted as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigaction(signal, &action, std::ptr::null_mut())
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(&INTERRUPTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_and_file_limits_refuse_only_known_excess() {
+        let files = [(PathBuf::from("a"), 60), (PathBuf::from("b"), 50)];
+        let mut capabilities = Capabilities::unknown();
+        let check = |c: &Capabilities| check_space(&files, Path::new("to"), c);
+        assert_eq!(check(&capabilities).unwrap(), 110);
+        capabilities.available_bytes = Some(110);
+        capabilities.max_file_bytes = Some(60);
+        assert_eq!(check(&capabilities).unwrap(), 110);
+        capabilities.available_bytes = Some(109);
+        assert_eq!(check(&capabilities).unwrap_err().path, Path::new("to"));
+        capabilities.max_file_bytes = Some(59);
+        assert_eq!(check(&capabilities).unwrap_err().path, Path::new("a"));
+    }
+}

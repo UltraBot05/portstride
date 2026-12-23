@@ -28,6 +28,14 @@ pub(super) enum PlanError {
         error: io::Error,
     },
     LimitExceeded,
+    NameNotAllowed(Vec<OsString>),
+    CrossesVolume(Vec<OsString>),
+    SelectedUnsupported(UnsupportedKind),
+}
+impl From<io::Error> for PlanError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
 }
 impl From<rustix::io::Errno> for PlanError {
     fn from(value: rustix::io::Errno) -> Self {
@@ -40,11 +48,15 @@ impl From<rustix::io::Errno> for PlanError {
 pub(super) enum NameBehavior {
     Unknown,
     FixtureConventionalAssumption,
+    /// Printable UTF-8, for APFS destinations.
+    AnyPrintable,
+    /// Also avoids names that FAT-family volumes or Windows cannot represent.
+    Portable,
 }
 fn require_name_behavior(behavior: NameBehavior) -> Result<(), PlanError> {
     match behavior {
         NameBehavior::Unknown => Err(PlanError::UnknownNameBehavior),
-        NameBehavior::FixtureConventionalAssumption => Ok(()),
+        _ => Ok(()),
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +67,9 @@ pub(super) enum UnsupportedKind {
     SelectedDirectory,
     /// A `._` file, which may hold another file's metadata. Reported, never copied.
     AppleDouble,
+    /// The `Icon\r` file of a folder with a custom icon. Its image is a resource
+    /// fork, which is metadata, so the file has no contents worth copying.
+    FolderIcon,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ItemKind {
@@ -74,6 +89,9 @@ pub(super) struct Plan {
     items: Vec<PlannedItem>,
     source_directories: BTreeMap<Vec<OsString>, Stat>,
     source_root: Stat,
+    /// The source root is only the folder holding the selection, so unrelated
+    /// changes in it do not matter; its identity still does.
+    source_root_is_parent: bool,
     destination_root: Stat,
 }
 
@@ -100,6 +118,9 @@ impl Plan {
     }
     pub(super) fn source_root(&self) -> &Stat {
         &self.source_root
+    }
+    pub(super) fn source_root_is_parent(&self) -> bool {
+        self.source_root_is_parent
     }
     pub(super) fn destination_root(&self) -> &Stat {
         &self.destination_root
@@ -381,6 +402,7 @@ pub(super) fn plan_selected(
         items,
         source_directories,
         source_root: source_stat,
+        source_root_is_parent: false,
         destination_root: fs::fstat(destination)?,
     })
 }
@@ -469,6 +491,193 @@ pub(super) fn plan_tree(
         items,
         source_directories: BTreeMap::new(),
         source_root: root_stat,
+        source_root_is_parent: false,
+        destination_root: fs::fstat(destination)?,
+    })
+}
+
+const MAX_SELECTION_ITEMS: usize = 100_000;
+
+fn printable(name: &str) -> bool {
+    // Bidirectional controls can make a printed name misleading.
+    !name.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+fn name_allowed(name: &OsStr, behavior: NameBehavior) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let main = text.strip_prefix("._").unwrap_or(text);
+    let stage_like = text
+        .get(..12)
+        .is_some_and(|start| start.eq_ignore_ascii_case(".portstride-"));
+    let portable = !main.ends_with(['.', ' '])
+        && !main.contains(['"', '*', ':', '<', '>', '?', '|', '\\'])
+        && !reserved_name(main.as_bytes());
+    !main.is_empty()
+        && text.encode_utf16().count() <= MAX_COMPONENT_BYTES
+        && printable(text)
+        && !stage_like
+        && (behavior == NameBehavior::AnyPrintable || portable)
+}
+/// Whether anything already occupies `name`, as the filesystem itself compares
+/// names. A stray `._name` counts: macOS would treat it as the new entry's metadata.
+pub(super) fn occupied(destination: &OwnedFd, name: &OsStr) -> io::Result<bool> {
+    let mut sidecar = OsString::from("._");
+    sidecar.push(name);
+    for candidate in [name, &sidecar] {
+        match fs::statat(destination, candidate, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Ok(true),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(rustix::io::Errno::NAMETOOLONG) if candidate != name => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+struct SelectionPlanner {
+    behavior: NameBehavior,
+    items: Vec<PlannedItem>,
+    directories: BTreeSet<(u64, u64)>,
+}
+impl SelectionPlanner {
+    fn entry_error(path: &[OsString], phase: &'static str, error: io::Error) -> PlanError {
+        PlanError::EntryIo {
+            path: path.to_vec(),
+            phase,
+            error,
+        }
+    }
+    fn add(
+        &mut self,
+        parent: &OwnedFd,
+        path: Vec<OsString>,
+        parent_device: u64,
+    ) -> Result<(), PlanError> {
+        if self.items.len() >= MAX_SELECTION_ITEMS || path.len() > MAX_DEPTH {
+            return Err(PlanError::LimitExceeded);
+        }
+        let name = path.last().ok_or(PlanError::UnsupportedName)?;
+        let icon = path.len() > 1 && name.as_bytes() == b"Icon\r";
+        if !icon && !name_allowed(name, self.behavior) {
+            return Err(PlanError::NameNotAllowed(path));
+        }
+        let stat = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| Self::entry_error(&path, "stat", error.into()))?;
+        if stat.st_dev as u64 != parent_device {
+            return Err(PlanError::CrossesVolume(path));
+        }
+        let mut kind = source_kind(&stat);
+        if icon {
+            // Only the empty file macOS creates; anything else keeps the name rule.
+            if kind != ItemKind::File || stat.st_size != 0 {
+                return Err(PlanError::NameNotAllowed(path));
+            }
+            kind = ItemKind::Unsupported(UnsupportedKind::FolderIcon);
+        }
+        if kind == ItemKind::File && name.as_bytes().starts_with(b"._") {
+            kind = ItemKind::Unsupported(UnsupportedKind::AppleDouble);
+        }
+        let child = if kind == ItemKind::Directory {
+            if !self.directories.insert(identity(&stat)) {
+                return Err(PlanError::DirectoryAlias);
+            }
+            Some(
+                open_child(parent, name, &stat).map_err(|error| match error {
+                    PlanError::Io(error) => Self::entry_error(&path, "open directory", error),
+                    other => other,
+                })?,
+            )
+        } else {
+            None
+        };
+        self.items.push(PlannedItem {
+            source_path: path.clone(),
+            path: path.clone(),
+            stat,
+            kind,
+        });
+        match child {
+            Some(child) => self.add_children(&child, &path, &stat),
+            None => Ok(()),
+        }
+    }
+    fn add_children(
+        &mut self,
+        directory: &OwnedFd,
+        path: &[OsString],
+        expected: &Stat,
+    ) -> Result<(), PlanError> {
+        use std::os::unix::ffi::OsStringExt;
+        let read_error =
+            |error: rustix::io::Errno| Self::entry_error(path, "read directory", error.into());
+        let mut names = Vec::new();
+        for entry in fs::Dir::read_from(directory).map_err(read_error)? {
+            let name = entry.map_err(read_error)?.file_name().to_bytes().to_vec();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            if names.len() + self.items.len() >= MAX_SELECTION_ITEMS {
+                return Err(PlanError::LimitExceeded);
+            }
+            names.push(OsString::from_vec(name));
+        }
+        names.sort();
+        let mut folded = BTreeSet::new();
+        for name in names {
+            let mut child = path.to_vec();
+            child.push(name);
+            let key = child
+                .last()
+                .map(|name| name.to_string_lossy().to_lowercase());
+            if !key.is_some_and(|key| folded.insert(key)) {
+                return Err(PlanError::Collision);
+            }
+            self.add(directory, child, expected.st_dev as u64)?;
+        }
+        if !same_snapshot(expected, &fs::fstat(directory)?) {
+            return Err(PlanError::DirectoryAlias);
+        }
+        Ok(())
+    }
+}
+/// Plan one selected file or folder named `name` inside `parent`.
+pub(super) fn plan_selection(
+    parent: &OwnedFd,
+    name: &OsStr,
+    destination: &OwnedFd,
+    behavior: NameBehavior,
+) -> Result<Plan, PlanError> {
+    require_name_behavior(behavior)?;
+    let source_root = fs::fstat(parent)?;
+    let selected = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    match source_kind(&selected) {
+        ItemKind::Unsupported(kind) => return Err(PlanError::SelectedUnsupported(kind)),
+        ItemKind::Directory => {
+            destination_outside(&open_child(parent, name, &selected)?, destination)?;
+        }
+        ItemKind::File if name.as_bytes().starts_with(b"._") => {
+            return Err(PlanError::SelectedUnsupported(UnsupportedKind::AppleDouble));
+        }
+        ItemKind::File => {}
+    }
+    if occupied(destination, name)? {
+        return Err(PlanError::Collision);
+    }
+    let mut planner = SelectionPlanner {
+        behavior,
+        items: Vec::new(),
+        directories: BTreeSet::new(),
+    };
+    planner.add(parent, vec![name.to_os_string()], selected.st_dev as u64)?;
+    Ok(Plan {
+        items: planner.items,
+        source_directories: BTreeMap::new(),
+        source_root,
+        source_root_is_parent: true,
         destination_root: fs::fstat(destination)?,
     })
 }
@@ -476,6 +685,30 @@ pub(super) fn plan_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_names_follow_the_destination() {
+        let any = NameBehavior::AnyPrintable;
+        let portable = NameBehavior::Portable;
+        for name in ["My File.txt", ".hidden", "é", "e\u{301}", "日本語", "a&b's"] {
+            assert!(name_allowed(OsStr::new(name), any), "{name}");
+            assert!(name_allowed(OsStr::new(name), portable), "{name}");
+        }
+        for name in ["what?", "a:b", "end.", "end ", "con.txt", "back\\slash"] {
+            assert!(name_allowed(OsStr::new(name), any), "{name}");
+            assert!(!name_allowed(OsStr::new(name), portable), "{name}");
+        }
+        for name in [
+            "tab\t",
+            "\u{202e}gpj.exe",
+            ".portstride-x",
+            ".PortStride-x",
+            "._",
+        ] {
+            assert!(!name_allowed(OsStr::new(name), any), "{name:?}");
+        }
+        assert!(!name_allowed(OsStr::from_bytes(b"\xff"), any));
+    }
 
     #[test]
     fn unknown_name_behavior_is_rejected() {
