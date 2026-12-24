@@ -16,7 +16,7 @@ The central rule: **a file under its real name must be complete and verified, an
 | --- | --- | --- |
 | M0 | `inspect`: read-only checks, plus test-data and scan-timing tools | Open: read-only checks accepted; copy timings wait until M4 ends or M5 starts |
 | M1 | `copy`: safe, sequential, verified copying | [Accepted](m1-acceptance-review.md) on 2026-12-23 |
-| M2 | Copying several files at once within one job, tuned to the drive | Not started |
+| M2 | Copying several files at once within one job, tuned to the drive | [Planned](m2-plan.md); awaiting approval |
 | M3 | Journal, pause and resume, retry, conflict choices, metadata | Not started |
 | M4–M6 | Native macOS app: alpha, beta, stable | Not started |
 | M7–M8 | Native Windows app: alpha, stable | Not started |
@@ -259,9 +259,9 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
   | 8 | 3.44–3.48 ms | 0.06 ms |
   | 16 | 2.84–3.07 ms | 0.07 ms |
 
-  Full flushes barely run in parallel, so more workers alone would help small files little. Sharing a flush delays the final rename and leaves more temporary files after a crash, so it needs the owner's decision and crash tests.
-- **Before M2:** whether the read-back should bypass the system's file cache.
-- **Before M2:** what other workers do when one fails, and whether scheduling belongs in `engine` or `platform-macos`.
+  Full flushes barely run in parallel, so more workers alone would help small files little. A [prototype](m2-plan.md#what-the-measurements-say) on 2026-12-24 confirmed this. Sharing one full flush between files was fastest in most runs. **Proposed:** a shared flush. An ordering barrier (`F_BARRIERFSYNC`) was considered and not recommended, because it needs hardware support that Apple guarantees only for its own SSDs. Awaiting the owner's decision.
+- Whether the read-back should bypass the system's file cache. The M2 plan proposes to leave this open.
+- **Before M2:** what other workers do when one fails. Proposed: stop promptly and remove their temporary files. The [M2 plan](m2-plan.md) also proposes putting worker choice in `engine` and running the workers in `platform-macos`.
 - Whether to preserve the downloaded-file mark before M3.
 - Whether M0's "CLI job manifest" from the roadmap is met by the `inspect` JSON report or needs its own format.
 - Whether to offer a faster, less strict verification level.
@@ -311,3 +311,4 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-23 | [Security reviews](m1-security-review.md) done: nothing critical or high; medium findings fixed or stated |
 | 2026-12-23 | Fixed command passed on an exFAT image before publishing |
 | 2026-12-23 | M1 accepted; GPL-3.0 chosen; README rewritten; first publication of M1 |
+| 2026-12-24 | M2 plan proposed, based on a flush prototype |

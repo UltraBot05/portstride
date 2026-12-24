@@ -82,7 +82,7 @@ All of these ran on disposable disk images. Physical drives, unplugging a drive 
 | --- | --- |
 | M0: read-only checks and test tools | [Open](docs/m0-acceptance-review.md). The checks work. Speed comparisons with Finder, ditto, rsync and rclone wait until the Mac app is near its beta. |
 | M1: safe copying, one file at a time | [Accepted](docs/m1-acceptance-review.md) on 2026-12-23 |
-| M2: several files at once, tuned to the drive | Next |
+| M2: several files at once, tuned to the drive | Next. The [plan](docs/m2-plan.md) awaits approval. |
 | M3: pause, resume, retry, conflict choices and metadata | Planned |
 | M4 to M6: native Mac app, from alpha to stable | Planned |
 | M7 and M8: native Windows app | Planned |
