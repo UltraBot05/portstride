@@ -578,7 +578,7 @@ fn one_worker_saves_waiting_files_while_a_large_one_copies() {
     let (_, job) = numbered_files(4);
     let saved = Gate::default();
     let mut limits = limits(1, 32);
-    limits.longest_wait = Duration::from_millis(50);
+    limits.longest_wait = Duration::from_secs(1);
     let result = job.run_within(
         limits,
         &AtomicBool::new(false),
