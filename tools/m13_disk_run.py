@@ -165,7 +165,8 @@ def run_disk(filesystem, binary, digest, revision, approved, probe=False, comman
             stage = 'command check'
             if file_digest(binary) != digest:
                 raise ValueError('program changed')
-            result = m13_command_check.check(binary, mount, portable=filesystem in ('exfat', 'fat32'))
+            result = m13_command_check.check(binary, mount, portable=filesystem in ('exfat', 'fat32'),
+                                            four_gib_limit=filesystem == 'fat32')
             store_observation(archive, 'copy_command_check', result)
             print('command:', json.dumps(result, sort_keys=True), flush=True)
         for batch in () if kind else BATCHES:

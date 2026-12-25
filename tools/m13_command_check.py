@@ -99,10 +99,34 @@ def check_workers(binary, mount, host, steps):
     process.send_signal(signal.SIGTERM)
     output, _ = process.communicate(timeout=300)
     steps.append({'step': 'interrupt eight workers', 'exit': process.returncode, 'output': output[-4000:]})
-    return {'failure': failed, 'interrupted': expect_complete_or_absent('stopped', process.returncode)}
+    stopped = expect_complete_or_absent('stopped', process.returncode)
+
+    # Stop once the first file has its real name, while others are being renamed.
+    # The copy may finish first, so the exit code is recorded, not required.
+    for number in range(64):
+        put(f'{host}/renaming/f{number:02}', os.urandom(2000) if number % 2 else b'')
+    process = subprocess.Popen(command(binary, [host + '/renaming'], mount) + workers, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+    first = f'{mount}/renaming'
+    while process.poll() is None and not (os.path.isdir(first) and any(n.startswith('f') for n in os.listdir(first))):
+        pass
+    process.send_signal(signal.SIGTERM)
+    output, _ = process.communicate(timeout=300)
+    steps.append({'step': 'interrupt while renaming', 'exit': process.returncode, 'output': output[-4000:]})
+    original, copied = tree(f'{host}/renaming'), tree(first)
+    wrong = sorted(path for path, digest in copied.items() if original.get(path, 'extra') != digest)
+    complete = len(copied) == len(original)
+    expect(process.returncode == (0 if complete else 3) and not wrong,
+           f'renaming exited {process.returncode} with {len(copied)} files, wrong: {wrong}')
+    # An empty file under a real name must be one that is reported as copied.
+    unreported = [path for path in copied if f'renaming/{path}"' in output]
+    expect(not unreported, f'files exist but are reported as not copied: {unreported}')
+    expect(not temporary_entries(mount), 'temporary entries remain')
+    return {'failure': failed, 'interrupted': stopped,
+            'interrupted_while_renaming': {'expected': len(original), 'copied': len(copied)}}
 
 
-def check(binary, mount, portable):
+def check(binary, mount, portable, four_gib_limit=False):
     """`portable` is whether the volume must refuse names Windows cannot use."""
     steps = []
     def copy(label, sources, destination):
@@ -139,6 +163,14 @@ def check(binary, mount, portable):
         code, _ = copy('unportable name', [host + '/odd'], mount)
         expect(code == (1 if portable else 0), f'unportable name exited {code}')
         expect(os.path.lexists(mount + '/odd') != portable, 'unportable name left the wrong entries')
+
+        if four_gib_limit:
+            # Sparse, so it takes no space on the host. The volume has room for it.
+            with open(host + '/too large', 'xb') as f:
+                f.truncate(1 << 32)
+            code, output = copy('file over 4 GiB', [host + '/too large'], mount)
+            expect(code == 1 and 'holds at most 4294967295 per file' in output, f'large file exited {code}: {output}')
+            expect(not os.path.lexists(mount + '/too large'), 'a refused file left an entry')
 
         os.mkdir(host + '/back', 0o700)
         code, output = copy('copy back', [mount + '/My Folder'], host + '/back')
