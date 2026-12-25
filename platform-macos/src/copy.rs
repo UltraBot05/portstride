@@ -10,11 +10,12 @@ use crate::{
     copy_transaction::{
         CommitMethod, CommitState, CopyFailure, ReservationDisposition, StageDisposition,
     },
+    device::{combine, device},
     job_plan::{ItemKind, NameBehavior, Plan, PlanError, UnsupportedKind, plan_selection},
 };
 use portstride_engine::{
     Capabilities,
-    schedule::{Device, Workload, choose},
+    schedule::{Device, Strategy, Workload, choose},
 };
 use rustix::fs;
 use std::{
@@ -27,6 +28,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 /// Files share one full flush of the drive until they hold this many bytes.
@@ -58,17 +60,24 @@ pub struct Prepared {
     pub bytes: u64,
     /// False when the volume did not report its free space.
     pub free_space_known: bool,
+    strategy: Strategy,
 }
 impl Prepared {
     /// The real folder, after following links in the requested path.
     pub fn destination(&self) -> &Path {
         &self.destination
     }
+    /// How many files will be copied at once, and why.
+    pub fn strategy(&self) -> &Strategy {
+        &self.strategy
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub files_done: usize,
     pub bytes_done: u64,
+    /// Files being copied or saved now.
+    pub active: usize,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
@@ -239,10 +248,12 @@ fn check_space(
 
 /// Check a copy without writing anything.
 ///
-/// Setting `cancel` stops the check, which is then refused.
+/// `workers` is the number of files to copy at once, or None to choose by the
+/// drives. Setting `cancel` stops the check, which is then refused.
 pub fn prepare(
     sources: &[PathBuf],
     destination: &Path,
+    workers: Option<usize>,
     cancel: &AtomicBool,
 ) -> Result<Prepared, Refusal> {
     let requested = destination;
@@ -277,6 +288,8 @@ pub fn prepare(
         (libc::PATH_MAX as usize).saturating_sub(destination.as_os_str().len() + 1);
     let mut names = BTreeSet::new();
     let (mut selections, mut files) = (Vec::new(), Vec::new());
+    let mut source_drive = None;
+    let mut last_volume = None;
     for source in sources {
         let metadata =
             std::fs::symlink_metadata(source).map_err(|error| refuse(source, error.to_string()))?;
@@ -292,6 +305,20 @@ pub fn prepare(
             return Err(refuse(source, "another selection has the same name"));
         }
         let source_folder = open(parent)?;
+        // A selected folder can be the top of another volume, so its own drive
+        // counts, not its parent's.
+        if last_volume != Some(metadata.dev()) {
+            last_volume = Some(metadata.dev());
+            let drive = if metadata.is_dir() {
+                device(open(&path)?)
+            } else {
+                device(&source_folder)
+            };
+            source_drive = Some(match source_drive.take() {
+                Some(other) => combine(other, drive),
+                None => drive,
+            });
+        }
         let plan = plan_selection(
             &source_folder,
             name,
@@ -313,7 +340,17 @@ pub fn prepare(
         selections.push((parent.to_path_buf(), plan));
     }
     let bytes = check_space(&files, &destination, &capabilities)?;
+    let open_files = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .unwrap_or(u64::MAX);
+    let work = Workload {
+        files: files.len(),
+        bytes,
+    };
+    let source_drive = source_drive.unwrap_or_else(Device::unknown);
+    let strategy = choose(&work, &source_drive, &device(&folder), open_files, workers);
     Ok(Prepared {
+        strategy,
         destination,
         selections,
         files: files.len(),
@@ -413,29 +450,15 @@ impl Prepared {
                 return Report { items };
             }
         };
-        let open_files = rustix::process::getrlimit(rustix::process::Resource::Nofile)
-            .current
-            .unwrap_or(u64::MAX);
-        let work = Workload {
-            files: self.files,
-            bytes: self.bytes,
-        };
-        // The drives are not examined yet, so one file is copied at a time.
-        let strategy = choose(
-            &work,
-            &Device::unknown(),
-            &Device::unknown(),
-            open_files,
-            None,
-        );
         // Files selected one by one usually share a folder, which then stays open.
         let mut last: Option<(PathBuf, Arc<OwnedFd>)> = None;
         let context = Context {
             limits: Limits {
-                workers: strategy.max,
-                start: strategy.start,
-                group_files: strategy.group_files,
+                workers: self.strategy.max,
+                start: self.strategy.start,
+                group_files: self.strategy.group_files,
                 group_bytes: GROUP_BYTES,
+                longest_wait: Duration::from_secs(1),
             },
             cancel,
             hook: &|_, _| Ok(()),
@@ -459,6 +482,7 @@ impl Prepared {
                 progress(Progress {
                     files_done: state.files_done,
                     bytes_done: state.bytes_done,
+                    active: state.active,
                 })
             },
         );
@@ -514,7 +538,7 @@ mod tests {
         std::fs::create_dir(&destination).unwrap();
         let sources = [PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
         let refusal = |cancel| {
-            prepare(&sources, &destination, &AtomicBool::new(cancel))
+            prepare(&sources, &destination, None, &AtomicBool::new(cancel))
                 .err()
                 .map(|refusal| refusal.reason)
         };

@@ -304,6 +304,7 @@ impl FixtureJob {
             start: 1,
             group_files: 1,
             group_bytes: u64::MAX,
+            longest_wait: std::time::Duration::MAX,
         };
         self.run_within(limits, cancel, &|| None, hook)
     }

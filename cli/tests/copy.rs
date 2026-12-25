@@ -194,11 +194,53 @@ fn unreadable_file_stops_and_reports_the_rest() {
         fs::write(folder.join(name), name).unwrap();
     }
     fs::set_permissions(folder.join("b"), fs::Permissions::from_mode(0o000)).unwrap();
-    let output = copy(&[&folder], &destination);
+    let output = command(&[&folder], &destination)
+        .args(["--accept-metadata-loss", "--workers", "1"])
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(3), "{}", text(&output));
     assert!(text(&output).contains("folder/b"));
     assert!(text(&output).contains("folder/c"));
     assert_eq!(entries(&destination.join("folder")), ["a"]);
+}
+
+#[test]
+fn a_failure_among_several_workers_leaves_only_complete_files() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    for number in 10..60 {
+        fs::write(folder.join(format!("f{number}")), vec![number; 300_000]).unwrap();
+    }
+    let bad = folder.join("f35");
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = command(&[&folder], &destination)
+        .args(["--accept-metadata-loss", "--workers", "8"])
+        .output()
+        .unwrap();
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(3), "{said}");
+    assert!(
+        said.contains("Failed") && said.contains("folder/f35"),
+        "{said}"
+    );
+    assert!(said.contains("Stopped at the first failure."), "{said}");
+    let copied = entries(&destination.join("folder"));
+    assert!(copied.len() < 49, "{said}");
+    for number in 10..60 {
+        let name = format!("f{number}");
+        // Each file is complete, or absent and named in the report.
+        if copied.contains(&name) {
+            let bytes = fs::read(destination.join("folder").join(&name)).unwrap();
+            assert_eq!(bytes, vec![number; 300_000]);
+        } else {
+            assert!(said.contains(&format!("folder/{name}\"")), "{name}: {said}");
+        }
+    }
+    assert!(
+        copied.iter().all(|name| name.starts_with('f')),
+        "{copied:?}"
+    );
 }
 
 #[test]
@@ -401,7 +443,7 @@ fn a_failed_write_leaves_no_partial_file() {
     fs::write(folder.join("c"), b"later").unwrap();
     // The system refuses to grow any file past 1 MiB, as a full disk would.
     let output = shell(
-        "trap '' XFSZ; ulimit -f 2048; exec \"$@\"",
+        "trap '' XFSZ; ulimit -f 2048; exec \"$@\" --workers 1",
         std::slice::from_ref(&folder),
         &destination,
     );
@@ -518,4 +560,62 @@ fn sidecars_with_unexplained_data_are_listed() {
     let output = copy(&[&folder], &destination);
     assert_eq!(output.status.code(), Some(3), "{}", text(&output));
     assert!(text(&output).contains("folder/._r"), "{}", text(&output));
+}
+
+#[test]
+fn the_number_of_workers_can_be_chosen() {
+    for workers in ["1", "8"] {
+        let (_, source, destination) = setup();
+        let folder = source.join("folder");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        for number in 0..70 {
+            let place = if number % 2 == 0 { "" } else { "inner" };
+            let bytes = vec![number as u8; number * 997];
+            fs::write(folder.join(place).join(format!("f{number}")), bytes).unwrap();
+        }
+        let output = command(&[&folder], &destination)
+            .args(["--accept-metadata-loss", "--workers", workers])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        assert!(text(&output).contains("as you chose"), "{}", text(&output));
+        for number in 0..70 {
+            let place = if number % 2 == 0 { "" } else { "inner" };
+            let copied = destination
+                .join("folder")
+                .join(place)
+                .join(format!("f{number}"));
+            assert_eq!(fs::read(copied).unwrap(), vec![number as u8; number * 997]);
+        }
+        assert_eq!(entries(&destination.join("folder")).len(), 36);
+        assert_eq!(entries(&destination.join("folder/inner")).len(), 35);
+    }
+}
+
+#[test]
+fn an_impossible_number_of_workers_is_refused() {
+    let (_, source, destination) = setup();
+    let file = source.join("file");
+    fs::write(&file, b"data").unwrap();
+    for arguments in [
+        &["--workers", "0"][..],
+        &["--workers", "17"],
+        &["--workers", "x"],
+        &["--workers", "-1"],
+        &["--workers"],
+        &["--workers", "2", "--workers", "2"],
+    ] {
+        let output = command(&[&file], &destination)
+            .arg("--accept-metadata-loss")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{arguments:?}: {}",
+            text(&output)
+        );
+        assert!(entries(&destination).is_empty());
+    }
 }

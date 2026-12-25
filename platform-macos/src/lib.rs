@@ -133,5 +133,7 @@ mod copy_orchestrator;
 #[cfg(target_os = "macos")]
 mod copy_pool;
 #[cfg(target_os = "macos")]
+mod device;
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 mod job_plan;

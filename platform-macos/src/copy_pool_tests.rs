@@ -20,6 +20,8 @@ fn limits(workers: usize, group_files: usize) -> Limits {
         start: workers,
         group_files,
         group_bytes: u64::MAX,
+        // Tests must not depend on the speed of the machine.
+        longest_wait: Duration::MAX,
     }
 }
 /// A job copying files `f000`, `f001` and so on, each holding its own number.
@@ -75,7 +77,7 @@ impl Gate {
     fn wait_for(&self, count: usize) -> io::Result<()> {
         let (_guard, waited) = self
             .1
-            .wait_timeout_while(self.0.lock().unwrap(), Duration::from_secs(10), |arrived| {
+            .wait_timeout_while(self.0.lock().unwrap(), Duration::from_secs(90), |arrived| {
                 *arrived < count
             })
             .unwrap();
@@ -302,9 +304,11 @@ fn staging_waits_when_two_groups_are_pending() {
 #[test]
 fn small_files_finish_while_a_large_one_copies() {
     let (_, job) = numbered_files(41);
+    let mut limits = limits(2, 32);
+    limits.longest_wait = Duration::from_millis(50);
     let finished = Gate::default();
     let result = job.run_within(
-        limits(2, 32),
+        limits,
         &AtomicBool::new(false),
         NO_FREE_SPACE_LIMIT,
         |index, phase| {

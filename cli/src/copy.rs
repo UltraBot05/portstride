@@ -1,3 +1,4 @@
+use portstride_engine::schedule::{MOST_WORKERS, Strategy};
 use portstride_platform_macos::copy::{
     MetadataLossAccepted, Progress, Status, cancel_on_interrupt, prepare,
 };
@@ -10,17 +11,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str =
-    "Usage: portstride copy <file or folder>... --destination <folder> --accept-metadata-loss";
+const USAGE: &str = "Usage: portstride copy <file or folder>... --destination <folder> [--workers <1-16>] --accept-metadata-loss";
 const METADATA: &str = "Portstride copies file contents only. Dates, permissions, ACLs, extended attributes and other metadata are not copied. This includes the mark macOS uses to warn about downloaded files, so treat copies of downloads with care. Add --accept-metadata-loss to continue on those terms.";
 
 struct Arguments {
     sources: Vec<PathBuf>,
     destination: PathBuf,
+    workers: Option<usize>,
     accepted: bool,
 }
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Arguments, String> {
     let (mut sources, mut destination, mut accepted) = (Vec::new(), None, false);
+    let mut workers = None;
     let mut positional_only = false;
     while let Some(arg) = args.next() {
         if !positional_only && arg == "--" {
@@ -32,6 +34,15 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Arguments, String> 
                 return Err("Destination was specified more than once.".into());
             }
             destination = Some(args.next().ok_or("Missing destination path.")?.into());
+        } else if !positional_only && arg == "--workers" {
+            if workers.is_some() {
+                return Err("Workers were specified more than once.".into());
+            }
+            let count = args
+                .next()
+                .and_then(|value| value.to_str()?.parse().ok())
+                .filter(|count| (1..=MOST_WORKERS).contains(count));
+            workers = Some(count.ok_or("--workers needs a whole number from 1 to 16.")?);
         } else if !positional_only && arg.to_string_lossy().starts_with('-') {
             return Err("Unknown option; use -- before source paths beginning with a dash.".into());
         } else {
@@ -44,6 +55,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Arguments, String> 
     Ok(Arguments {
         sources,
         destination: destination.ok_or("Missing --destination.")?,
+        workers,
         accepted,
     })
 }
@@ -56,6 +68,33 @@ macro_rules! say {
         let _ = writeln!($stream $(, $($text)+)?);
     };
 }
+/// Say how many files are copied at once, and why.
+fn describe(strategy: &Strategy) -> String {
+    let has = |code| strategy.reasons.contains(&code);
+    let reason = if has("USER_SELECTED") {
+        "as you chose"
+    } else if has("ROTATIONAL_DEVICE") {
+        "a hard disk is involved, and it is faster that way"
+    } else if has("CAPABILITY_UNCERTAIN_FALLBACK") {
+        "the type of a drive is unknown, or it is on a network"
+    } else if has("MANY_INDEPENDENT_FILES") {
+        "the drives are solid-state"
+    } else {
+        "there is only one"
+    };
+    match (strategy.start, strategy.max) {
+        (_, 1) if has("MANY_INDEPENDENT_FILES") => {
+            "Copying one file at a time: few files may be open at once.".to_owned()
+        }
+        (_, 1) => format!("Copying one file at a time: {reason}."),
+        (start, max) if start == max => {
+            format!("Copying up to {max} files at a time: {reason}.")
+        }
+        (start, max) => {
+            format!("Copying up to {max} files at a time, starting with {start}: {reason}.")
+        }
+    }
+}
 fn show_progress(progress: Progress, files: usize, bytes: u64) {
     // A total of zero bytes has nothing to measure.
     let percent = (u128::from(progress.bytes_done) * 100)
@@ -63,9 +102,10 @@ fn show_progress(progress: Progress, files: usize, bytes: u64) {
         .unwrap_or(100);
     let _ = write!(
         std::io::stderr(),
-        "\r{percent:>3}%  {} of {files} files, {} of {bytes} bytes",
+        "\r{percent:>3}%  {} of {files} files, {} of {bytes} bytes, {} active   ",
         progress.files_done,
-        progress.bytes_done
+        progress.bytes_done,
+        progress.active
     );
     let _ = std::io::stderr().flush();
 }
@@ -77,7 +117,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     }
     let cancel =
         cancel_on_interrupt().map_err(|error| format!("Cannot handle interruption: {error}"))?;
-    let prepared = match prepare(&arguments.sources, &arguments.destination, cancel) {
+    let prepared = match prepare(
+        &arguments.sources,
+        &arguments.destination,
+        arguments.workers,
+        cancel,
+    ) {
         Ok(prepared) => prepared,
         Err(refusal) => {
             // Debug formatting escapes control characters in untrusted names.
@@ -93,6 +138,19 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         plural(files),
         prepared.destination()
     );
+    if files > 1 {
+        let strategy = prepared.strategy();
+        say!(std::io::stdout(), "{}", describe(strategy));
+        if arguments
+            .workers
+            .is_some_and(|asked| asked.min(files) > strategy.max)
+        {
+            say!(
+                std::io::stdout(),
+                "That is fewer than you chose, because of the limit on open files."
+            );
+        }
+    }
     if !prepared.free_space_known {
         say!(
             std::io::stdout(),
@@ -125,7 +183,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             Status::NotCopied(reason) => Some(format!("Not copied ({reason})")),
             Status::Failed(reason) => Some(format!("Failed ({reason})")),
             Status::Cancelled => Some("Cancelled".to_owned()),
-            Status::Stopped => Some("Stopped because another item failed".to_owned()),
+            Status::Stopped => {
+                waiting += 1;
+                Some("Stopped because another item failed".to_owned())
+            }
             Status::NotAttempted => {
                 waiting += 1;
                 Some("Not attempted".to_owned())

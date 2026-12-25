@@ -23,9 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A staged file waits at most this long for others to share its flush.
-const LONGEST_WAIT: Duration = Duration::from_secs(1);
-
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     /// Files being staged, plus the group being committed, at one time.
@@ -36,6 +33,8 @@ pub(super) struct Limits {
     pub(super) group_files: usize,
     /// A group also closes once it holds this many bytes.
     pub(super) group_bytes: u64,
+    /// A staged file waits at most this long for others to share its flush.
+    pub(super) longest_wait: Duration,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolProgress {
@@ -368,7 +367,7 @@ impl Coordinator<'_, '_> {
                 || self.waiting.iter().map(|w| w.staged.bytes()).sum::<u64>() >= limits.group_bytes
                 || self
                     .waiting_since
-                    .is_some_and(|since| since.elapsed() >= LONGEST_WAIT)
+                    .is_some_and(|since| since.elapsed() >= limits.longest_wait)
                 || (self.staging.is_empty() && !can_start))
     }
     fn commit_group(&mut self) {
@@ -430,7 +429,11 @@ impl Coordinator<'_, '_> {
                 break;
             }
             let wait = match self.waiting_since {
-                Some(since) if self.committing == 0 => LONGEST_WAIT.saturating_sub(since.elapsed()),
+                Some(since) if self.committing == 0 => self
+                    .context
+                    .limits
+                    .longest_wait
+                    .saturating_sub(since.elapsed()),
                 // Nothing to do until a worker reports.
                 _ => Duration::from_secs(60),
             };
