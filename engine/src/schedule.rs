@@ -46,6 +46,10 @@ pub struct Strategy {
 
 pub const MOST_WORKERS: usize = 16;
 const START_WORKERS: usize = 4;
+/// Files of this average size or more are limited by reading and hashing, which
+/// more workers speed up. Smaller ones are limited by creating and renaming, where
+/// more than a few get in each other's way. Measured in docs/m2-benchmark.md.
+const LARGER_FILES: u64 = 256 * 1024;
 const LARGEST_GROUP: usize = 32;
 const LARGE_FILE: u64 = 1024 * 1024 * 1024;
 /// Open files kept for everything besides workers and waiting files.
@@ -85,7 +89,12 @@ pub fn choose(
     } else if either(Medium::Unknown) || !local {
         (1, 1, "CAPABILITY_UNCERTAIN_FALLBACK")
     } else {
-        (START_WORKERS, MOST_WORKERS, "MANY_INDEPENDENT_FILES")
+        let start = if work.bytes / work.files as u64 >= LARGER_FILES {
+            MOST_WORKERS
+        } else {
+            START_WORKERS
+        };
+        (start, MOST_WORKERS, "MANY_INDEPENDENT_FILES")
     };
     let mut reasons = vec![reason];
     if source.disk.is_some() && source.disk == destination.disk {
@@ -299,6 +308,23 @@ mod tests {
             let strategy = choose(&MANY, &local, &destination, 10_000, Some(4));
             assert_eq!((strategy.group_files, strategy.max), (group, 4));
         }
+    }
+
+    #[test]
+    fn larger_files_start_with_more_workers() {
+        let a = drive(Medium::SolidState, "disk0");
+        let start = |average: u64| {
+            let bytes = 100 * average;
+            chosen(Workload { files: 100, bytes }, &a, &a).0
+        };
+        assert_eq!(start(LARGER_FILES - 1), 4);
+        assert_eq!(start(LARGER_FILES), 16);
+        assert_eq!(start(u64::MAX / 100), 16);
+        let few = Workload {
+            files: 6,
+            bytes: 6 * LARGER_FILES,
+        };
+        assert_eq!(chosen(few, &a, &a).0, 6);
     }
 
     fn tuner(start: usize, max: usize) -> Tuner {
