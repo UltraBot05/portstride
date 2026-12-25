@@ -1,6 +1,6 @@
 # M2 acceptance review
 
-**Not accepted yet.** The code, tests, benchmark, independent review and an exFAT image run are done. FAT32, a separate APFS volume and an external drive each need the owner's approval.
+**Not accepted yet.** The code, tests, benchmark, independent review and runs on exFAT and FAT32 images are done. A separate APFS volume and an external drive each need the owner's approval.
 
 Reviewed on 2026-12-25 against the [plan](m2-plan.md).
 
@@ -45,11 +45,22 @@ On 2026-12-26, with the owner's approval, `tools/m13_disk_run.py --command` ran 
 | One unreadable file among 40 | 13 files were saved and matched. The rest were listed. No temporary or partial file remained |
 | Interrupted with 24 files selected | Nothing was saved and nothing remained |
 
-The five earlier command checks passed too, with automatic workers. The interruption came before any file was saved, so stopping during the final renames was not tested on exFAT. The image was detached and deleted, and all 42 archived records matched their digests.
+The five earlier command checks passed too, with automatic workers. The interruption came before any file was saved, so stopping during the final renames was not tested on exFAT. The later FAT32 run did test it, and exFAT uses the same final step. The image was detached and deleted, and all 42 archived records matched their digests.
+
+## FAT32 image
+
+On the same day, with separate approval, the checks ran once on a new disposable FAT32 image, at revision `0e26d6b38cb9683d26a0610c142c09f1e6cef9a9` with the same program. This was the first run of the `copy` command on FAT32.
+
+- The three checks above gave the same results.
+- A file of 4,294,967,296 bytes, one more than FAT32 can hold, was refused before anything was written. The volume had room for it.
+- Interrupted just after the first of 64 files got its real name, the copy kept that file and removed the rest. No empty file stayed under a real name.
+- The other five command checks passed.
+
+The image was detached and deleted, and all 43 archived records matched their digests.
 
 ## Not tested
 
-- M2 on FAT32 or a separate APFS volume.
+- M2 on a separate APFS volume.
 - Any physical external drive, hard disk or network volume. Whether several workers help an external solid-state drive is unknown.
 - Whether a volume on several drives is recognized as such.
 - Power loss, and unplugging during a copy.

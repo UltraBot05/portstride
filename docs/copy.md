@@ -4,7 +4,7 @@
 portstride copy <file or folder>... --destination <folder> [--workers <1-16>] --accept-metadata-loss
 ```
 
-`copy` puts each selected file or folder into the destination folder under its own name. It is new. It has been tested on [disposable APFS and exFAT disk images](m1-3-validation-plan.md#copy-command-results), but not on a physical external drive. On FAT32, only the copy engine beneath it has been tested. Keep your originals.
+`copy` puts each selected file or folder into the destination folder under its own name. It is new. It has been tested on disposable [APFS and exFAT](m1-3-validation-plan.md#copy-command-results) and [FAT32](m2-acceptance-review.md#fat32-image) disk images, but not on a physical external drive. Keep your originals.
 
 ## What it does
 

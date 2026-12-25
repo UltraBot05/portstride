@@ -72,7 +72,7 @@ These checks take time. To make up for it, small files share one flush, and seve
 | APFS, case-insensitive | Passed | Passed |
 | APFS, case-sensitive | Passed | Not run |
 | exFAT | Passed | Passed |
-| FAT32 | Passed, including refusal of a file over 4 GiB | Not run |
+| FAT32 | Passed, including refusal of a file over 4 GiB | Passed, including refusal of a file over 4 GiB |
 
 All of these ran on disposable disk images. Physical drives, unplugging a drive during a copy, power loss, network drives and NTFS are untested. The [validation record](docs/m1-3-validation-plan.md) has the details.
 
