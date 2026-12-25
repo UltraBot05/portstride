@@ -587,7 +587,7 @@ impl Job {
                 );
                 self.record("file_attempt", item.path(), None)
                     .map_err(|e| ("fixture ledger", e.to_string()))?;
-                let request = Request::new(auth, &stage);
+                let request = Request::new(auth, source_name, name, &stage);
                 let ledger_complete = std::cell::Cell::new(false);
                 let observer_error = std::cell::RefCell::new(None);
                 match copy_transaction::copy_with_hook(

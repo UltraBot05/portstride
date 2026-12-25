@@ -2,15 +2,18 @@
 use crate::copy_transaction::{
     Authorization, AuthorizationRequest, BUFFER, CommitMethod, CommitState, Completed, CopyFailure,
     Durability, FailureKind, MetadataPolicy, MetadataProfile, Request, ReservationDisposition,
-    StageDisposition, check_limits, read_chunk, write_chunk,
+    StageDisposition, Staged, Stop, check_limits, commit_staged, discard, flush_group, read_chunk,
+    stage_file, write_chunk,
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{self, Read, Write},
     os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::PathBuf,
+    sync::atomic::AtomicBool,
 };
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
@@ -122,7 +125,7 @@ impl Fixture {
         })
     }
 
-    fn authorization(&self) -> io::Result<Authorization<'_>> {
+    fn authorization(&self) -> io::Result<Authorization> {
         self.cleanup_eligible.set(false);
         Authorization::authorize(self.authorization_request())
             .map_err(|error| io::Error::other(format!("{error:?}")))
@@ -390,7 +393,12 @@ fn provider_copies_between_separate_controlled_directories() {
     request.source_dir = &source.dir;
     request.source = &source.source;
     let authorization = Authorization::authorize(request).unwrap();
-    let request = Request::new(authorization, &destination.stage);
+    let request = Request::new(
+        authorization,
+        OsStr::new("source"),
+        OsStr::new("destination"),
+        &destination.stage,
+    );
     let cancel = std::sync::atomic::AtomicBool::new(false);
     crate::copy_transaction::copy(request, MetadataPolicy::BytesOnlyAcknowledged, &cancel).unwrap();
     assert_eq!(
@@ -410,7 +418,12 @@ fn provider_copies_between_separate_controlled_directories() {
 #[test]
 fn restricted_executor_copies_through_its_normal_entry_point() {
     let fixture = Fixture::new(b"executor").unwrap();
-    let request = Request::new(fixture.authorization().unwrap(), &fixture.stage);
+    let request = Request::new(
+        fixture.authorization().unwrap(),
+        OsStr::new("source"),
+        OsStr::new("destination"),
+        &fixture.stage,
+    );
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let result =
         crate::copy_transaction::copy(request, MetadataPolicy::BytesOnlyAcknowledged, &cancel)
@@ -428,7 +441,12 @@ fn authorization_rejects_source_replaced_before_execution() {
     let authorization = fixture.authorization().unwrap();
     std::fs::rename(fixture.root.join("source"), fixture.root.join("original")).unwrap();
     std::fs::write(fixture.root.join("source"), b"replacement").unwrap();
-    let request = Request::new(authorization, &fixture.stage);
+    let request = Request::new(
+        authorization,
+        OsStr::new("source"),
+        OsStr::new("destination"),
+        &fixture.stage,
+    );
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let failure =
         crate::copy_transaction::copy(request, MetadataPolicy::BytesOnlyAcknowledged, &cancel)
@@ -944,7 +962,7 @@ fn cancellation_interrupts_short_write_loop() {
     }
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut writer = Partial(&cancel, Vec::new());
-    assert!(write_chunk(&mut writer, b"abc", &cancel, &mut 0).is_err());
+    assert!(write_chunk(&mut writer, b"abc", Stop::user(&cancel), &mut 0).is_err());
     assert_eq!(writer.1, b"a");
 }
 
@@ -964,7 +982,7 @@ fn read_retries_interruption_and_returns_short_read() {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut buf = [0u8; 4];
     assert_eq!(
-        read_chunk(&mut Reader(false), &mut buf, &cancel).unwrap(),
+        read_chunk(&mut Reader(false), &mut buf, Stop::user(&cancel)).unwrap(),
         1
     );
     assert_eq!(buf[0], 42);
@@ -994,7 +1012,7 @@ fn writes_retry_interruption_and_short_writes() {
         first: true,
         bytes: Vec::new(),
     };
-    write_chunk(&mut writer, b"abc", &cancel, &mut 0).unwrap();
+    write_chunk(&mut writer, b"abc", Stop::user(&cancel), &mut 0).unwrap();
     assert_eq!(writer.bytes, b"abc");
 }
 
@@ -1015,13 +1033,13 @@ fn write_zero_and_io_errors_are_not_retried() {
     }
     let cancel = std::sync::atomic::AtomicBool::new(false);
     assert_eq!(
-        write_chunk(&mut Broken(true), b"a", &cancel, &mut 0)
+        write_chunk(&mut Broken(true), b"a", Stop::user(&cancel), &mut 0)
             .unwrap_err()
             .kind(),
         io::ErrorKind::WriteZero
     );
     assert_eq!(
-        write_chunk(&mut Broken(false), b"a", &cancel, &mut 0)
+        write_chunk(&mut Broken(false), b"a", Stop::user(&cancel), &mut 0)
             .unwrap_err()
             .to_string(),
         "injected write error"
@@ -1108,7 +1126,7 @@ fn rejects_non_component_request_names() {
 }
 
 #[test]
-fn failure_reports_written_and_flushed_without_claiming_verification() {
+fn failure_reports_written_bytes_without_claiming_flush_or_verification() {
     let fixture = Fixture::new(b"source").unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let failure = copy_with_hook(
@@ -1124,8 +1142,97 @@ fn failure_reports_written_and_flushed_without_claiming_verification() {
     )
     .unwrap_err();
     assert_eq!(failure.progress.written, 6);
-    assert!(failure.progress.flushed);
+    assert!(!failure.progress.flushed);
     assert_eq!(failure.progress.verified, 0);
+}
+
+fn staged(fixture: &Fixture) -> Staged {
+    let request = Request::new(
+        fixture.authorization().unwrap(),
+        OsStr::new("source"),
+        OsStr::new("destination"),
+        &fixture.stage,
+    );
+    let cancel = AtomicBool::new(false);
+    stage_file(
+        &request,
+        MetadataPolicy::BytesOnlyAcknowledged,
+        Stop::user(&cancel),
+        &mut |_, _| Ok(()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_stop_is_told_apart_from_a_user_cancel() {
+    for (user, expected) in [
+        (false, FailureKind::Stopped),
+        (true, FailureKind::Cancelled),
+    ] {
+        let fixture = Fixture::new(b"source").unwrap();
+        let mut group = [staged(&fixture)];
+        flush_group(&mut group).unwrap();
+        let [staged] = group;
+        let (user, failed) = (AtomicBool::new(user), AtomicBool::new(true));
+        let failure =
+            commit_staged(staged, Stop::new(&user, &failed), &mut |_, _| Ok(())).unwrap_err();
+        assert_eq!(failure.kind, expected);
+        assert_eq!(failure.staging, StageDisposition::Removed);
+        assert!(!fixture.root.join("destination").exists());
+    }
+}
+
+#[test]
+fn a_staged_file_has_no_final_name_until_commit() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let mut group = [staged(&fixture)];
+    assert_eq!(group[0].bytes(), 6);
+    flush_group(&mut group).unwrap();
+    assert!(!fixture.root.join("destination").exists());
+    let [staged] = group;
+    let cancel = AtomicBool::new(false);
+    let done = commit_staged(staged, Stop::user(&cancel), &mut |_, _| Ok(())).unwrap();
+    assert!(done.progress.flushed);
+    assert_eq!(
+        std::fs::read(fixture.root.join("destination")).unwrap(),
+        b"source"
+    );
+}
+
+#[test]
+fn an_unflushed_copy_is_not_committed() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let cancel = AtomicBool::new(false);
+    let failure =
+        commit_staged(staged(&fixture), Stop::user(&cancel), &mut |_, _| Ok(())).unwrap_err();
+    assert_eq!(failure.cause.to_string(), "copy was not flushed");
+    assert_eq!(failure.staging, StageDisposition::Removed);
+    assert!(!fixture.root.join("destination").exists());
+}
+
+#[test]
+fn a_source_changed_after_staging_is_not_committed() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let mut group = [staged(&fixture)];
+    flush_group(&mut group).unwrap();
+    std::fs::write(fixture.root.join("source"), b"change").unwrap();
+    let [staged] = group;
+    let cancel = AtomicBool::new(false);
+    let failure = commit_staged(staged, Stop::user(&cancel), &mut |_, _| Ok(())).unwrap_err();
+    assert_eq!(failure.commit, CommitState::NotCommitted);
+    assert_eq!(failure.staging, StageDisposition::Removed);
+    assert!(!fixture.root.join("destination").exists());
+}
+
+#[test]
+fn discard_removes_the_stage() {
+    let fixture = Fixture::new(b"source").unwrap();
+    let staged = staged(&fixture);
+    assert!(fixture.root.join(&fixture.stage).exists());
+    let failure = discard(staged, io::Error::other("given up"), &mut |_, _| Ok(()));
+    assert_eq!(failure.cause.to_string(), "given up");
+    assert_eq!(failure.staging, StageDisposition::Removed);
+    assert!(!fixture.root.join(&fixture.stage).exists());
 }
 
 #[test]
@@ -1619,6 +1726,8 @@ fn fat32_refuses_a_file_one_byte_over_its_limit_before_staging() {
     authorization.source = &source;
     let request = Request::new(
         Authorization::authorize(authorization).unwrap(),
+        OsStr::new("source"),
+        OsStr::new("destination"),
         &fixture.stage,
     );
     let failure = crate::copy_transaction::copy_with_hook(
