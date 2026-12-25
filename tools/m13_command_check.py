@@ -54,6 +54,54 @@ def command(binary, sources, destination):
     return [binary, 'copy', *sources, '--accept-metadata-loss', '--destination', destination]
 
 
+def temporary_entries(folder):
+    return [n for _, folders, files in os.walk(folder) for n in folders + files if 'portstride-' in n]
+
+
+def check_workers(binary, mount, host, steps):
+    """Copy with eight workers: many empty files, one failure, and an interruption."""
+    workers = ['--workers', '8']
+    def expect_complete_or_absent(name, code):
+        original, copied = tree(f'{host}/{name}'), tree(f'{mount}/{name}')
+        wrong = sorted(path for path, digest in copied.items() if original.get(path, 'extra') != digest)
+        expect(code == 3 and not wrong, f'{name} exited {code}, wrong files: {wrong}')
+        expect(len(copied) < len(original), f'{name} was copied completely')
+        expect(not temporary_entries(mount), 'temporary entries remain')
+        return {'expected': len(original), 'copied': len(copied)}
+
+    # Empty files can share an inode number on exFAT, so they are mixed with others.
+    for number in range(100):
+        put(f'{host}/many/{number % 5}/empty {number}', b'')
+        put(f'{host}/many/{number % 5}/small {number}', os.urandom(1 + number * 200))
+    for number in range(10):
+        put(f'{host}/many/large {number}', os.urandom(500_000))
+    result = subprocess.run(command(binary, [host + '/many'], mount) + workers, capture_output=True, text=True, timeout=300)
+    steps.append({'step': 'eight workers', 'exit': result.returncode, 'output': (result.stdout + result.stderr)[-2000:]})
+    expect(result.returncode == 0, f'eight workers exited {result.returncode}: {result.stdout}{result.stderr}')
+    expect(tree(mount + '/many') == tree(host + '/many'), 'copy with eight workers differs')
+    expect(not temporary_entries(mount), 'temporary entries remain')
+
+    for number in range(40):
+        put(f'{host}/failing/f{number:02}', os.urandom(4000) if number % 2 else b'')
+    bad = f'{host}/failing/f20'
+    os.chmod(bad, 0)
+    result = subprocess.run(command(binary, [host + '/failing'], mount) + workers, capture_output=True, text=True, timeout=300)
+    os.chmod(bad, 0o600)
+    steps.append({'step': 'one failure among eight workers', 'exit': result.returncode, 'output': (result.stdout + result.stderr)[-4000:]})
+    failed = expect_complete_or_absent('failing', result.returncode)
+
+    for number in range(24):
+        put(f'{host}/stopped/f{number:02}', os.urandom(500_000))
+    process = subprocess.Popen(command(binary, [host + '/stopped'], mount) + workers, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+    while process.poll() is None and not temporary_entries(mount):
+        time.sleep(0.001)
+    process.send_signal(signal.SIGTERM)
+    output, _ = process.communicate(timeout=300)
+    steps.append({'step': 'interrupt eight workers', 'exit': process.returncode, 'output': output[-4000:]})
+    return {'failure': failed, 'interrupted': expect_complete_or_absent('stopped', process.returncode)}
+
+
 def check(binary, mount, portable):
     """`portable` is whether the volume must refuse names Windows cannot use."""
     steps = []
@@ -109,6 +157,7 @@ def check(binary, mount, portable):
         steps.append({'step': 'interrupt', 'exit': process.returncode, 'output': output[-2000:]})
         added = {n for n in os.listdir(mount) if not n.startswith('._')} - before
         expect(process.returncode == 3 and not added, f'interrupt exited {process.returncode}, left {sorted(added)}')
-        expect(not [n for n in os.listdir(mount) if 'portstride-' in n], 'temporary entries remain')
+        expect(not temporary_entries(mount), 'temporary entries remain')
+        report['eight_workers'] = check_workers(binary, mount, host, steps)
     report['result'] = 'passed'
     return report
