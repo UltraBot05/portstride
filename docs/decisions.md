@@ -336,3 +336,4 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-24 | M2 plan proposed, based on a flush prototype |
 | 2026-12-25 | M2 plan approved; shared flushes, worker pool, drive type and `--workers` built |
 | 2026-12-25 | M2 [reviewed](m2-acceptance-review.md) and [measured](m2-benchmark.md); automatic start changed after missing its target |
+| 2026-12-26 | M2 passed on a disposable exFAT image with 8 workers |

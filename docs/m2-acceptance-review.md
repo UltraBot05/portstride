@@ -1,6 +1,6 @@
 # M2 acceptance review
 
-**Not accepted yet.** The code, tests, benchmark and independent review are done. Tests on disk images and an external drive need the owner's approval.
+**Not accepted yet.** The code, tests, benchmark, independent review and an exFAT image run are done. FAT32, a separate APFS volume and an external drive each need the owner's approval.
 
 Reviewed on 2026-12-25 against the [plan](m2-plan.md).
 
@@ -27,7 +27,7 @@ One reviewer read the change without running it. It found no path to data loss, 
 | Progress still counted files that could not be saved | Fixed |
 | No test noticed if a flush was removed | Fixed |
 | Some tests depended on timing; one planned interruption test was missing | Fixed |
-| A disk image might report itself as solid-state | Open. It affects speed only |
+| A disk image might report itself as solid-state | Not on the exFAT test image, whose type was unknown, so it got one worker |
 
 The fixes have tests that failed first. They were not independently reviewed again.
 
@@ -35,9 +35,21 @@ The fixes have tests that failed first. They were not independently reviewed aga
 
 Seventeen guards were removed one at a time, among them the flushes, the stop signal, the worker and group limits and the free-space wait. Tests caught sixteen. The other is a second look for an existing name just before the rename. The rename refuses to overwrite by itself, so that check only gives a clearer message.
 
+## exFAT image
+
+On 2026-12-26, with the owner's approval, `tools/m13_disk_run.py --command` ran once on a new disposable exFAT image. It used macOS 27.3, revision `32ecf89fe7413dbb57eb47c9962234d1e3649b12` and the program with SHA-256 `cb774b522db2b8d27c341e35224f080ef557300e9986428ed749088dff5954c2`.
+
+| Check with 8 workers | Result |
+| --- | --- |
+| 210 files, 100 of them empty | All matched. Empty files can share an inode number on exFAT, and this caused no confusion |
+| One unreadable file among 40 | 13 files were saved and matched. The rest were listed. No temporary or partial file remained |
+| Interrupted with 24 files selected | Nothing was saved and nothing remained |
+
+The five earlier command checks passed too, with automatic workers. The interruption came before any file was saved, so stopping during the final renames was not tested on exFAT. The image was detached and deleted, and all 42 archived records matched their digests.
+
 ## Not tested
 
-- M2 on exFAT, FAT32 or a separate APFS volume. exFAT matters most, because empty files there can share an inode number.
+- M2 on FAT32 or a separate APFS volume.
 - Any physical external drive, hard disk or network volume. Whether several workers help an external solid-state drive is unknown.
 - Whether a volume on several drives is recognized as such.
 - Power loss, and unplugging during a copy.
