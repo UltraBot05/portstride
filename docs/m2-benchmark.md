@@ -37,9 +37,26 @@ On 2026-12-26, with the owner's approval, from the internal drive to one Samsung
 | 4 files of 128 MiB | 2.56 | 2.53 | | 1.13 | | | 1.11 | 2.3 |
 | 1 file of 512 MiB | 2.59 | | | | | | 2.59 | 1.0 |
 
-**Tiny files gain far less here: 1.6 times, against 11 on the internal drive.** Even with one worker and shared flushes, each tiny file costs about 3.5 ms. The cause was not measured. The final step on exFAT makes more changes to the folder, so that is the first thing to examine.
+**Tiny files gain far less here: 1.6 times, against 11 on the internal drive.** Even with one worker and shared flushes, each tiny file costs about 3.5 ms. [The cause](#why-tiny-files-gain-little-on-exfat) is exFAT itself.
 
 Automatic was within 3% of the best fixed number each time. These runs are smaller than the internal ones, so compare ratios, not seconds.
+
+### Why tiny files gain little on exFAT
+
+Measured on 2026-12-26 on the same T7, with timers in a temporary copy of the program. 1,000 files of 0 to 8 KiB, 4 workers.
+
+| Step, per file | exFAT on the T7 | APFS, internal |
+| --- | ---: | ---: |
+| Final step: checks and rename, one file at a time | 2.3 ms | 0.2 ms |
+| Whole job | 2.4 ms | 0.4 ms |
+
+- One thread does the final step, and on exFAT that step takes almost the whole job. Adding workers therefore changes little.
+- Creating an empty file takes 0.66 ms on this drive, against 0.04 ms on the internal one. macOS marks each new file with the program that made it (`com.apple.provenance`). exFAT cannot store that mark, so macOS writes a second, `._` file for each one.
+- The final step creates a file to reserve the name (0.7 to 0.8 ms), then renames over it (0.5 to 0.6 ms). Asking for the stronger rename first, which exFAT refuses, costs 0.1 to 0.2 ms.
+- Doing the final step for 2, 4 or 8 files at once shortened the job by 12 to 22%, and more than 2 at once added almost nothing. The filesystem appears to handle these changes one after another.
+- For scale, `cp -R` took 3.3 ms per file and `ditto` 2.7 ms on the same files and drive, two runs each. Neither checks its copies. This was a diagnostic, not the controlled comparison planned for M0.
+
+The code was left as it is ([D-106](decisions.md)).
 
 ## Where M2 did badly
 

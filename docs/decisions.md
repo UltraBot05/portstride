@@ -208,6 +208,7 @@ The owner approved the [plan](m2-plan.md) and its three choices on 2026-12-25: s
 | D-103 | Start with 16 workers if files average 256 KiB or more, otherwise 4 | Small files are held back by creating and renaming, larger ones by hashing. [Measured](m2-benchmark.md#where-m2-did-badly), then checked on other files | Always starting with 4, which took nearly twice as long as the best setting on a mixed folder. One fixed number, which was never good everywhere |
 | D-104 | One flush per file unless the destination is known to be local | Nothing promises that a server saves every file when asked through one of them | Sharing flushes everywhere, as first built |
 | D-105 | A group that waited one second is saved even if every worker is busy | Otherwise finished photos would have no real name while a long video is copied | Waiting for a free worker, as first built |
+| D-106 | Leave the final step on exFAT as it is | [Measured](m2-benchmark.md#why-tiny-files-gain-little-on-exfat): exFAT itself is the limit, and `cp` and `ditto` were slower on the same files | Finishing 2 files at once, about 18% faster for tiny files on exFAT, but it changes the most safety-critical step. Dropping the reserved name, which would risk replacing a file |
 
 Full flushes compared with `fsync`, per 4 KiB file on the internal drive:
 
@@ -288,7 +289,6 @@ Full flushes compared with `fsync`, per 4 KiB file on the internal drive:
 - Whether M0's "CLI job manifest" from the roadmap is met by the `inspect` JSON report or needs its own format.
 - Whether to offer a faster, less strict verification level.
 - Whether shared USB drive folders should be allowed with a warning.
-- Why tiny files gain little on exFAT, and whether its final step can be made cheaper without weakening it.
 
 ## Interview questions
 
@@ -341,3 +341,4 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-26 | The `copy` command passed on a disposable FAT32 image, with M2 and 8 workers |
 | 2026-12-26 | First physical external drive: all copies matched; tiny files on exFAT gained only 1.6 times, to be examined later |
 | 2026-12-26 | M2 accepted |
+| 2026-12-26 | Tiny files on exFAT explained: the filesystem is the limit; code unchanged |
