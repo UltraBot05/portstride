@@ -16,7 +16,7 @@ The central rule: **a file under its real name must be complete and verified, an
 | --- | --- | --- |
 | M0 | `inspect`: read-only checks, plus test-data and scan-timing tools | Open: read-only checks accepted; copy timings wait until M4 ends or M5 starts |
 | M1 | `copy`: safe, sequential, verified copying | [Accepted](m1-acceptance-review.md) on 2026-12-23 |
-| M2 | Copying several files at once within one job, tuned to the drive | [Planned](m2-plan.md); awaiting approval |
+| M2 | Copying several files at once within one job, tuned to the drive | Built and [measured](m2-benchmark.md); [disk tests and acceptance](m2-acceptance-review.md) remain |
 | M3 | Journal, pause and resume, retry, conflict choices, metadata | Not started |
 | M4–M6 | Native macOS app: alpha, beta, stable | Not started |
 | M7–M8 | Native Windows app: alpha, stable | Not started |
@@ -36,6 +36,8 @@ The central rule: **a file under its real name must be complete and verified, an
 | 256 MiB | Memory budget for names in `inspect` | A hostile folder used over 4 GB before. The replayed attack stopped at 149 MB. |
 | 10,000 items | Earlier test-only planner | The first, stricter bound. Still used by the engine tests. |
 | 256 levels | `inspect` folder depth | Stops runaway or cyclic trees. |
+| 16 and 4 | Workers at the start, for larger and small files | Measured on one internal drive. 16 is also the most allowed. |
+| 32 files, 64 MiB, 1 s | One shared flush | 64 files were 9% faster but would leave more files unnamed after a forced quit. |
 | 100 ms | Progress refresh | Avoids spending time redrawing the terminal. |
 | 6 GiB | Test disk image | Larger than 4 GiB, so a file over the FAT32 limit is refused for its size and not for lack of space. |
 | 8 GiB + 64 MiB | Free space kept on the Mac during disk tests | Prevents a test from filling the owner's drive. |
@@ -187,6 +189,35 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 | D-091 | Print the real destination, unknown free space and use of the weaker commit | The user should know what was checked and what was not. |
 | D-079 | No JSON output yet | Its format should follow the needs of the app and of M2. |
 
+## M2: several files at once
+
+The owner approved the [plan](m2-plan.md) and its three choices on 2026-12-25: shared flushes, stopping promptly after a failure, and reading the drive type.
+
+| ID | Decision | Why | Rejected |
+| --- | --- | --- | --- |
+| D-093 | Several files share one full flush | A full flush costs about 3.5 ms and hardly runs in parallel, so more workers alone would barely help small files. Each file is still written, flushed with `fsync`, read back and compared before the shared flush, and gets its real name only after it | `F_BARRIERFSYNC`, which is guaranteed only on Apple's own drives. Skipping the full flush |
+| D-094 | A group closes at 32 files, 64 MiB or one second, or when nothing else can start | Limits how much finished work waits without a real name | One flush for the whole copy, which would leave everything unnamed until the end |
+| D-095 | When one file fails, files in progress stop and are removed, but files already compared are still saved | They are correct copies, and M1 also kept files finished before the failure. Ctrl-C still discards everything without a real name | Letting every running file finish. Discarding correct copies |
+| D-096 | A separate `Stopped` result | "Failed" would blame a file that had nothing wrong | Reporting them as cancelled or failed |
+| D-097 | Plain threads and channels, with one coordinating thread | Files are blocking work, and there are at most 16 workers. One thread decides everything, so there are few shared variables to get wrong | An async runtime. A thread-pool library |
+| D-098 | The coordinator creates folders itself, in plan order | A folder always exists before its files, without waiting rules between workers | Letting workers create folders |
+| D-099 | Folders are opened again just before the rename | A waiting file then holds three open files instead of six, and a replaced folder is noticed | Holding every folder open. Raising the system's open-file limit |
+| D-100 | Read the drive type from the I/O Registry, without opening the drive | It needs no permission. A volume on several drives counts as unknown, because the first drive may not speak for the others | Running `diskutil` and parsing its text. Guessing from a speed test |
+| D-101 | Several workers only between local solid-state drives | A hard disk loses time moving between files. Unknown and network drives keep the cautious setting. `--workers` overrides this | Several workers everywhere |
+| D-102 | A crash inside a worker counts as a failure of that file | One defect must not hang the copy or look like success | Letting the program abort, which would leave temporary files |
+| D-103 | Start with 16 workers if files average 256 KiB or more, otherwise 4 | Small files are held back by creating and renaming, larger ones by hashing. [Measured](m2-benchmark.md#where-m2-did-badly), then checked on other files | Always starting with 4, which took nearly twice as long as the best setting on a mixed folder. One fixed number, which was never good everywhere |
+| D-104 | One flush per file unless the destination is known to be local | Nothing promises that a server saves every file when asked through one of them | Sharing flushes everywhere, as first built |
+| D-105 | A group that waited one second is saved even if every worker is busy | Otherwise finished photos would have no real name while a long video is copied | Waiting for a free worker, as first built |
+
+Full flushes compared with `fsync`, per 4 KiB file on the internal drive:
+
+| Workers | `F_FULLFSYNC` | `fsync` |
+| ---: | ---: | ---: |
+| 1 | 4.04–4.40 ms | 0.15 ms |
+| 4 | 3.64 ms | 0.05–0.06 ms |
+| 8 | 3.44–3.48 ms | 0.06 ms |
+| 16 | 2.84–3.07 ms | 0.07 ms |
+
 ## Testing and evidence
 
 | ID | Decision | Why |
@@ -242,6 +273,9 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 | Copies inherited access for other users | Security review | A file's mode is not its only permission. |
 | "100,000 items" did not bound memory | Security review | Limit what grows, not a stand-in for it. |
 | The design notes said `fsync`; the program uses `F_FULLFSYNC` | Checking this log against the compiled program | Know what a library call does on each platform. This one also explains most of the small-file cost. |
+| The first automatic worker setting took almost twice as long as the best one on mixed files | The full benchmark | Measure the default, not only the best case. |
+| The drive-type code crashed on a missing value | A test that compares it with `diskutil` | In Rust, `then_some` builds its value even when it is not used. |
+| Small files waited unnamed behind a large one | Independent review | A time limit means nothing if nobody is free to act on it. |
 | Normal disk detach always failed after one test batch | Simulating the whole sequence | Tests that replace every connection hide faults in the connections. |
 
 ## Open decisions
@@ -249,19 +283,7 @@ Main pieces: `plan_selection` (`job_plan.rs`) builds the plan. `Job::run` (`copy
 - How strict verification must be before a move may delete the source.
 - Rust-to-Swift connection: C interface or separate process.
 - Oldest supported macOS version, signing, and App Store or direct download.
-- Default number of parallel files in M2. The specification suggests starting at 4 within a range of 1 to 16; this must be measured.
-- **Before M2: the flush policy.** Whether every file needs `F_FULLFSYNC`, or several could share one. A reviewer measured, per 4 KiB file on the internal drive:
-
-  | Workers | `F_FULLFSYNC` | `fsync` |
-  | ---: | ---: | ---: |
-  | 1 | 4.04–4.40 ms | 0.15 ms |
-  | 4 | 3.64 ms | 0.05–0.06 ms |
-  | 8 | 3.44–3.48 ms | 0.06 ms |
-  | 16 | 2.84–3.07 ms | 0.07 ms |
-
-  Full flushes barely run in parallel, so more workers alone would help small files little. A [prototype](m2-plan.md#what-the-measurements-say) on 2026-12-24 confirmed this. Sharing one full flush between files was fastest in most runs. **Proposed:** a shared flush. An ordering barrier (`F_BARRIERFSYNC`) was considered and not recommended, because it needs hardware support that Apple guarantees only for its own SSDs. Awaiting the owner's decision.
-- Whether the read-back should bypass the system's file cache. The M2 plan proposes to leave this open.
-- **Before M2:** what other workers do when one fails. Proposed: stop promptly and remove their temporary files. The [M2 plan](m2-plan.md) also proposes putting worker choice in `engine` and running the workers in `platform-macos`.
+- Whether the read-back should bypass the system's file cache. The M2 plan leaves this open.
 - Whether to preserve the downloaded-file mark before M3.
 - Whether M0's "CLI job manifest" from the roadmap is met by the `inspect` JSON report or needs its own format.
 - Whether to offer a faster, less strict verification level.
@@ -287,8 +309,8 @@ Not by itself. The system may answer the read from its memory cache. Before that
 **What happens if the process is killed?**
 On APFS, only a `.portstride-…` file remains, and the copy can be repeated. A test does this. On exFAT and FAT32, a kill during the final step can also leave an empty file under the real name.
 
-**Why is it slow with small files, and what is next?**
-Each file has its own flush, read-back, checks and rename, and the flush alone takes about 3.5 ms on the test Mac. M2 will profile this and then copy several files at once with a fixed limit. A single large file will probably stay sequential.
+**Why was M1 slow with small files, and what fixed it?**
+Each file had its own flush, read-back, checks and rename, and the flush alone took about 3.5 ms on the test Mac. M2 lets up to 32 files share one flush, which alone made tiny files about 7 times as fast. Copying several files at once raised that to 11 times. A single file is no faster.
 
 **What was the hardest bug?**
 On exFAT a file's inode number changed after its first data was flushed, so "is this still our file?" gave the wrong answer. The fix was to compare the open file with its name at the same moment.
@@ -312,3 +334,5 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-23 | Fixed command passed on an exFAT image before publishing |
 | 2026-12-23 | M1 accepted; GPL-3.0 chosen; README rewritten; first publication of M1 |
 | 2026-12-24 | M2 plan proposed, based on a flush prototype |
+| 2026-12-25 | M2 plan approved; shared flushes, worker pool, drive type and `--workers` built |
+| 2026-12-25 | M2 [reviewed](m2-acceptance-review.md) and [measured](m2-benchmark.md); automatic start changed after missing its target |

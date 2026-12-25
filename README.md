@@ -58,12 +58,12 @@ You must pass `--accept-metadata-loss`, because Portstride does not preserve met
 
 1. It checks the whole selection for name conflicts, size limits, free space and unsafe destination folders. Any problem stops the copy before the first write.
 2. It writes the file under a temporary name and computes a SHA-256 hash of the source as it reads.
-3. It asks the drive to save the data permanently, reads the copy back through macOS and compares the hashes.
+3. It reads the copy back through macOS and compares the hashes, then asks the drive to save the data permanently. Several small files can share that last step.
 4. It renames the copy to its real name, using a system call that fails if the name is already taken.
 
 exFAT and FAT32 do not support that last call, so Portstride uses a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit) there. A crash at that moment can leave an empty file under the real name. The read-back can come from memory, so it catches copying errors but may miss a fault in the drive itself.
 
-These checks take time. Portstride copies one file at a time and is much slower than `cp`, mostly with small files. On the development Mac's internal drive, 1,000 files of 4 KiB took about 5.4 seconds and a single 1 GiB file took about 3.5 seconds. Copying several files at once is the next milestone.
+These checks take time. To make up for it, small files share one flush, and several files are copied at once between local solid-state drives. On the development Mac's internal drive, 5,000 tiny files take about 2.4 seconds, down from 26. A single file is no faster than before. The [benchmark](docs/m2-benchmark.md) has the details.
 
 ## What has been tested
 
@@ -82,7 +82,7 @@ All of these ran on disposable disk images. Physical drives, unplugging a drive 
 | --- | --- |
 | M0: read-only checks and test tools | [Open](docs/m0-acceptance-review.md). The checks work. Speed comparisons with Finder, ditto, rsync and rclone wait until the Mac app is near its beta. |
 | M1: safe copying, one file at a time | [Accepted](docs/m1-acceptance-review.md) on 2026-12-23 |
-| M2: several files at once, tuned to the drive | Next. The [plan](docs/m2-plan.md) awaits approval. |
+| M2: several files at once, tuned to the drive | Built and measured. [Disk tests remain](docs/m2-acceptance-review.md). |
 | M3: pause, resume, retry, conflict choices and metadata | Planned |
 | M4 to M6: native Mac app, from alpha to stable | Planned |
 | M7 and M8: native Windows app | Planned |

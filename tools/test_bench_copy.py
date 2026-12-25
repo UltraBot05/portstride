@@ -1,0 +1,61 @@
+import argparse
+import random
+import tempfile
+import unittest
+from pathlib import Path
+
+import bench_copy
+
+COPY = """#!/bin/sh
+cp -R "$2" "$4/"
+"""
+
+
+class BenchCopy(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.work = Path(folder.name)
+        self.source = self.work / "source"
+        self.source.mkdir()
+        bench_copy.create(self.source, [("a/b", 9), ("c", 0)], random.Random(1))
+
+    def program(self, text):
+        path = self.work / "program"
+        path.write_text(text)
+        path.chmod(0o755)
+        return ("name", str(path), None)
+
+    def run_once(self, text):
+        expected = bench_copy.digests(self.source)
+        return bench_copy.run_once(self.program(text), self.source, expected, self.work)
+
+    def test_a_correct_copy_is_timed_and_removed(self):
+        self.assertGreater(self.run_once(COPY), 0)
+        self.assertEqual(list(self.work.glob("copy-*")), [])
+
+    def test_wrong_missing_and_extra_files_are_errors(self):
+        for change in ('echo x >> "$4/source/c"', 'rm "$4/source/c"', 'echo x > "$4/left"'):
+            with self.subTest(change), self.assertRaisesRegex(RuntimeError, "differs"):
+                self.run_once(COPY + change + "\n")
+
+    def test_a_failed_program_is_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, "exit 3"):
+            self.run_once("#!/bin/sh\nexit 3\n")
+
+    def test_workloads_are_repeatable_and_bounded(self):
+        for name in ("tiny", "tree", "mixed", "large", "single", "uniform-64"):
+            first = bench_copy.sizes(name, 1, random.Random(5))
+            self.assertEqual(first, bench_copy.sizes(name, 1, random.Random(5)))
+            self.assertEqual(len({path for path, _ in first}), len(first))
+            self.assertLessEqual(sum(size for _, size in first), 2 * 1024**3)
+
+    def test_variants(self):
+        self.assertEqual(bench_copy.parse_variant("a=/x@4"), ("a", "/x", 4))
+        self.assertEqual(bench_copy.parse_variant("a=/x"), ("a", "/x", None))
+        with self.assertRaises(argparse.ArgumentTypeError):
+            bench_copy.parse_variant("a")
+
+
+if __name__ == "__main__":
+    unittest.main()
