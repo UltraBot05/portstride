@@ -1,6 +1,6 @@
 # M2 acceptance review
 
-**Not accepted yet.** The code, tests, benchmark, independent review and runs on exFAT and FAT32 images are done. A separate APFS volume and an external drive each need the owner's approval.
+**Not accepted yet.** The code, tests, benchmark, independent review runs on exFAT and FAT32 images and one external drive are done. The owner has not accepted it yet.
 
 Reviewed on 2026-12-25 against the [plan](m2-plan.md).
 
@@ -9,7 +9,7 @@ Reviewed on 2026-12-25 against the [plan](m2-plan.md).
 | Requirement | State | Evidence |
 | --- | --- | --- |
 | Every hash matches; no temporary files after failure or cancellation | VERIFIED on the internal drive | Every benchmark copy matched. Tests stop 8 workers with a signal, fail one file among many and crash a worker, then check every file |
-| Tiny files and source tree at least 2 times as fast as M1 | VERIFIED | 11.1 and 12.4 times |
+| Tiny files and source tree at least 2 times as fast as M1 | VERIFIED on the internal drive only | 11.1 and 12.4 times. On the external exFAT drive, tiny files were only 1.6 times as fast; the source tree was not run there |
 | Automatic at least 1.2 times as fast as one worker, on two of three | VERIFIED | 1.6, 1.5 and 7.3 times |
 | Automatic within 10% of the best fixed number | VERIFIED after a change | 5%, 0.3% and 0%. The first version failed on the mixed folder; see the [benchmark](m2-benchmark.md#where-m2-did-badly) |
 | Single file at most 10% slower | VERIFIED | 0.4% slower, within noise |
@@ -58,10 +58,18 @@ On the same day, with separate approval, the checks ran once on a new disposable
 
 The image was detached and deleted, and all 43 archived records matched their digests.
 
+## External drive
+
+On 2026-12-26 the owner allowed the use of one folder on a Samsung T7 formatted as exFAT. Only generated files were copied, and the test removed only what it had created. All 60 timed copies matched. The [results](m2-benchmark.md#external-drive) show gains for mixed and large files and a small one for tiny files.
+
+The drive type was recognized as solid-state at 10 Gb/s. The connection did not drop during the test. The drive had dropped out on other ports of this Mac before, so unplugging and lost connections remain untested on purpose.
+
+The rounds wrote about 20 GB. The owner had been told at most 15.
+
 ## Not tested
 
 - M2 on a separate APFS volume.
-- Any physical external drive, hard disk or network volume. Whether several workers help an external solid-state drive is unknown.
+- Other external drives, hard disks and network volumes.
 - Whether a volume on several drives is recognized as such.
 - Power loss, and unplugging during a copy.
 - Apple's documentation does not name exFAT among the formats that support a full flush. The owner accepted this with the plan.

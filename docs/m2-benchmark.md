@@ -1,6 +1,6 @@
 # M2 benchmark
 
-Measured on 2026-12-25 with [`tools/bench_copy.py`](../tools/bench_copy.py), on one MacBook with an M4 Pro and 24 GB of memory, macOS 27.3. Source and destination were on the same internal solid-state drive. No external drive has been measured.
+Measured on 2026-12-25 with [`tools/bench_copy.py`](../tools/bench_copy.py), on one MacBook with an M4 Pro and 24 GB of memory, macOS 27.3. Source and destination were on the same internal solid-state drive, except in [External drive](#external-drive).
 
 M1 is commit `ed3734c`. M2 is `b7d1dfc` for tiny files, the source tree and large files, and `988ae9e` for the mixed folder and the single file. The change between them affects only files averaging 256 KiB or more, and does not change how four files are copied.
 
@@ -25,6 +25,21 @@ The planned large files were 1 GiB. They were halved to write less to the drive.
 - **A single file gains nothing**, as intended.
 
 With the usual limit of 256 open files, automatic uses up to 8 workers and groups of 15. Tiny files took 2.43 s and the mixed folder 0.75 s.
+
+## External drive
+
+On 2026-12-26, with the owner's approval, from the internal drive to one Samsung T7, a portable solid-state drive formatted as exFAT and connected at 10 Gb/s. The program was built from `0e26d6b`. Seconds, medians of three runs. Every copy matched.
+
+| Workload | M1 | 1 | 2 | 4 | 8 | 16 | Auto | M1 / auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 files, 0 to 8 KiB | 8.49 | 7.05 | 5.04 | 5.17 | 5.25 | 5.27 | 5.17 | 1.6 |
+| 439 mixed files, 511 MiB | 5.22 | 4.21 | 2.28 | 1.54 | 1.53 | 1.56 | 1.57 | 3.3 |
+| 4 files of 128 MiB | 2.56 | 2.53 | | 1.13 | | | 1.11 | 2.3 |
+| 1 file of 512 MiB | 2.59 | | | | | | 2.59 | 1.0 |
+
+**Tiny files gain far less here: 1.6 times, against 11 on the internal drive.** Even with one worker and shared flushes, each tiny file costs about 3.5 ms. The cause was not measured. The final step on exFAT makes more changes to the folder, so that is the first thing to examine.
+
+Automatic was within 3% of the best fixed number each time. These runs are smaller than the internal ones, so compare ratios, not seconds.
 
 ## Where M2 did badly
 

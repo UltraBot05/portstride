@@ -63,7 +63,7 @@ You must pass `--accept-metadata-loss`, because Portstride does not preserve met
 
 exFAT and FAT32 do not support that last call, so Portstride uses a [slightly weaker method](docs/m1-executor-contract.md#reserved-commit) there. A crash at that moment can leave an empty file under the real name. The read-back can come from memory, so it catches copying errors but may miss a fault in the drive itself.
 
-These checks take time. To make up for it, small files share one flush, and several files are copied at once between local solid-state drives. On the development Mac's internal drive, 5,000 tiny files take about 2.4 seconds, down from 26. A single file is no faster than before. The [benchmark](docs/m2-benchmark.md) has the details.
+These checks take time. To make up for it, small files share one flush, and several files are copied at once between local solid-state drives. On the development Mac's internal drive, 5,000 tiny files take about 2.4 seconds, down from 26. On one external exFAT drive, a mixed folder copies about 3 times as fast as before, but tiny files only 1.6 times. A single file is no faster than before. The [benchmark](docs/m2-benchmark.md) has the details.
 
 ## What has been tested
 
@@ -74,7 +74,7 @@ These checks take time. To make up for it, small files share one flush, and seve
 | exFAT | Passed | Passed |
 | FAT32 | Passed, including refusal of a file over 4 GiB | Passed, including refusal of a file over 4 GiB |
 
-All of these ran on disposable disk images. Physical drives, unplugging a drive during a copy, power loss, network drives and NTFS are untested. The [validation record](docs/m1-3-validation-plan.md) has the details.
+All of these ran on disposable disk images. One external solid-state drive, a Samsung T7 with exFAT, also passed. Other drives, unplugging a drive during a copy, power loss, network drives and NTFS are untested. The [validation record](docs/m1-3-validation-plan.md) has the details.
 
 ## Roadmap
 

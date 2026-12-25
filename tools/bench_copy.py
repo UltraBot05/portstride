@@ -2,8 +2,8 @@
 """Time Portstride builds and worker counts against each other.
 
 Creates its own files in a new folder below --work, copies them in random order
-of variants, compares every copy with its source and prints JSON. It removes only
-the folder it created.
+of variants, compares every copy with its source and prints JSON. With --destination,
+the copies go to a new folder there instead. It removes only the folders it created.
 """
 import argparse
 import hashlib
@@ -68,7 +68,8 @@ def digests(folder):
     """Every file below `folder` with its hash. Reading also warms the cache."""
     found = {}
     for path in sorted(folder.rglob("*")):
-        if path.is_file():
+        # macOS adds `._` files itself on volumes such as exFAT.
+        if path.is_file() and not path.name.startswith("._"):
             with open(path, "rb") as file:
                 found[str(path.relative_to(folder))] = hashlib.file_digest(file, "sha256").hexdigest()
     return found
@@ -112,6 +113,7 @@ def summarize(times):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--destination", type=Path, help="an existing folder on the drive to measure")
     parser.add_argument("--workload", required=True)
     parser.add_argument("--variant", type=parse_variant, action="append", required=True)
     parser.add_argument("--repeat", type=int, default=5)
@@ -121,10 +123,14 @@ def main():
     rng = random.Random(options.seed)
     files = sizes(options.workload, options.scale, rng)
     total = sum(size for _, size in files)
-    if shutil.disk_usage(options.work).free < 3 * total + 10 * 1024 * MIB:
+    places = [options.work, options.destination or options.work]
+    if any(shutil.disk_usage(place).free < 3 * total + 10 * 1024 * MIB for place in places):
         parser.error("not enough free space for a safe measurement")
     work = Path(tempfile.mkdtemp(prefix="portstride-bench-", dir=options.work))
+    copies = work
     try:
+        if options.destination:
+            copies = Path(tempfile.mkdtemp(prefix="portstride-bench-", dir=options.destination))
         source = work / "source"
         source.mkdir()
         create(source, files, rng)
@@ -132,8 +138,10 @@ def main():
         times = {variant[0]: [] for variant in options.variant}
         for _ in range(options.repeat):
             for variant in rng.sample(options.variant, len(options.variant)):
-                times[variant[0]].append(run_once(variant, source, expected, work))
+                times[variant[0]].append(run_once(variant, source, expected, copies))
     finally:
+        if copies != work:
+            shutil.rmtree(copies)
         shutil.rmtree(work)
     print(json.dumps({
         "workload": options.workload,

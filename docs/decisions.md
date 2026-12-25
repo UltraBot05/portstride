@@ -338,3 +338,4 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-25 | M2 [reviewed](m2-acceptance-review.md) and [measured](m2-benchmark.md); automatic start changed after missing its target |
 | 2026-12-26 | M2 passed on a disposable exFAT image with 8 workers |
 | 2026-12-26 | The `copy` command passed on a disposable FAT32 image, with M2 and 8 workers |
+| 2026-12-26 | First physical external drive: all copies matched; tiny files on exFAT gained only 1.6 times, to be examined later |
