@@ -125,6 +125,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             Status::NotCopied(reason) => Some(format!("Not copied ({reason})")),
             Status::Failed(reason) => Some(format!("Failed ({reason})")),
             Status::Cancelled => Some("Cancelled".to_owned()),
+            Status::Stopped => Some("Stopped because another item failed".to_owned()),
             Status::NotAttempted => {
                 waiting += 1;
                 Some("Not attempted".to_owned())

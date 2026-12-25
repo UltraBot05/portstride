@@ -18,10 +18,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub(super) const BUFFER: usize = 1024 * 1024;
@@ -32,17 +29,21 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
 
 // The caller must establish trust in the parent and ancestors, including ACLs,
 // and prevent concurrent entry or mount changes. Identity checks cannot prove it.
-// It owns its descriptors because a staged file outlives the call that created it.
-#[derive(Clone)]
-pub(super) struct Authorization {
-    source_dir: Arc<OwnedFd>,
-    source_name: OsString,
-    final_name: OsString,
-    dir: Arc<OwnedFd>,
-    parent: Arc<OwnedFd>,
-    component: String,
-    root: PathBuf,
+pub(super) struct Authorization<'a> {
+    folders: Folders<'a>,
+    source_name: &'a std::ffi::OsStr,
+    final_name: &'a std::ffi::OsStr,
+    component: &'a str,
+    root: &'a std::path::Path,
     source_identity: std::fs::Metadata,
+}
+/// The open folders around one file. A commit gets them again, so that files
+/// waiting for a shared flush keep few descriptors open.
+#[derive(Clone, Copy)]
+pub(super) struct Folders<'a> {
+    pub(super) source_dir: &'a OwnedFd,
+    pub(super) dir: &'a OwnedFd,
+    pub(super) parent: &'a OwnedFd,
 }
 pub(super) struct AuthorizationRequest<'a> {
     pub(super) source_dir: &'a std::os::fd::OwnedFd,
@@ -76,13 +77,13 @@ impl From<rustix::io::Errno> for AuthorizationError {
         Self::Io(error.into())
     }
 }
-impl Authorization {
-    pub(super) fn authorize(request: AuthorizationRequest<'_>) -> Result<Self, AuthorizationError> {
+impl<'a> Authorization<'a> {
+    pub(super) fn authorize(request: AuthorizationRequest<'a>) -> Result<Self, AuthorizationError> {
         Self::authorize_with_probe(request, crate::probe)
     }
 
     fn authorize_with_probe(
-        request: AuthorizationRequest<'_>,
+        request: AuthorizationRequest<'a>,
         probe: impl FnOnce(&std::path::Path) -> portstride_engine::Capabilities,
     ) -> Result<Self, AuthorizationError> {
         if !valid_name(std::ffi::OsStr::new(request.component))
@@ -113,18 +114,21 @@ impl Authorization {
             return Err(AuthorizationError::SourceChanged);
         }
         let authorization = Self {
-            source_dir: Arc::new(request.source_dir.try_clone()?),
-            source_name: request.source_name.to_owned(),
-            final_name: request.final_name.to_owned(),
-            dir: Arc::new(request.dir.try_clone()?),
-            parent: Arc::new(request.parent.try_clone()?),
-            component: request.component.to_owned(),
-            root: request.root.to_owned(),
+            folders: Folders {
+                source_dir: request.source_dir,
+                dir: request.dir,
+                parent: request.parent,
+            },
+            source_name: request.source_name,
+            final_name: request.final_name,
+            component: request.component,
+            root: request.root,
             source_identity,
         };
-        check_fixture(&authorization).map_err(|_| AuthorizationError::DestinationChanged)?;
-        let held = fs::fstat(&authorization.dir)?;
-        let capabilities = probe(&authorization.root);
+        check_fixture(authorization.folders, authorization.component)
+            .map_err(|_| AuthorizationError::DestinationChanged)?;
+        let held = fs::fstat(authorization.folders.dir)?;
+        let capabilities = probe(authorization.root);
         if capabilities.probe_identity != Some((held.st_dev as u64, held.st_ino)) {
             return Err(AuthorizationError::DestinationChanged);
         }
@@ -132,8 +136,8 @@ impl Authorization {
             return Err(AuthorizationError::DestinationAccessUnknownOrDenied);
         }
         match fs::statat(
-            &authorization.dir,
-            &authorization.final_name,
+            authorization.folders.dir,
+            authorization.final_name,
             AtFlags::SYMLINK_NOFOLLOW,
         ) {
             Ok(_) => return Err(AuthorizationError::DestinationConflict),
@@ -144,7 +148,7 @@ impl Authorization {
     }
 }
 pub(super) struct Request<'a> {
-    authorization: Authorization,
+    authorization: Authorization<'a>,
     source_name: &'a std::ffi::OsStr,
     final_name: &'a std::ffi::OsStr,
     stage: &'a str,
@@ -152,15 +156,10 @@ pub(super) struct Request<'a> {
 }
 impl<'a> Request<'a> {
     // The caller must generate an unpredictable, fresh stage name for each request.
-    pub(super) fn new(
-        authorization: Authorization,
-        source_name: &'a std::ffi::OsStr,
-        final_name: &'a std::ffi::OsStr,
-        stage: &'a str,
-    ) -> Self {
+    pub(super) fn new(authorization: Authorization<'a>, stage: &'a str) -> Self {
         Self {
-            source_name,
-            final_name,
+            source_name: authorization.source_name,
+            final_name: authorization.final_name,
             authorization,
             stage,
             buffer_size: BUFFER,
@@ -367,13 +366,9 @@ fn valid_final_name(name: &std::ffi::OsStr) -> bool {
             .is_some_and(|start| start.eq_ignore_ascii_case(STAGE_PREFIX.as_bytes()))
 }
 
-fn check_fixture(fixture: &Authorization) -> io::Result<()> {
-    let held = fs::fstat(&fixture.dir)?;
-    let named = fs::statat(
-        &fixture.parent,
-        fixture.component.as_str(),
-        AtFlags::SYMLINK_NOFOLLOW,
-    )?;
+fn check_fixture(folders: Folders<'_>, component: &str) -> io::Result<()> {
+    let held = fs::fstat(folders.dir)?;
+    let named = fs::statat(folders.parent, component, AtFlags::SYMLINK_NOFOLLOW)?;
     if fs::FileType::from_raw_mode(named.st_mode) != fs::FileType::Directory
         || held.st_dev != named.st_dev
         || held.st_ino != named.st_ino
@@ -429,8 +424,8 @@ fn commit_reserved(
     reservation: &mut Reservation,
     commit_unknown: &mut bool,
 ) -> io::Result<()> {
-    let dir = &target.authorization.dir;
-    let final_name = target.authorization.final_name.as_os_str();
+    let dir = &target.dir;
+    let final_name = target.final_name.as_os_str();
     // Where extended attributes live in `._` files, macOS moves or removes them
     // together with their main file, so an existing one would be lost.
     let mut sidecar = std::ffi::OsString::from("._");
@@ -485,7 +480,12 @@ fn commit_reserved(
 
 /// What a stage belongs to, kept until it is committed or removed.
 struct Target {
-    authorization: Authorization,
+    /// Held so that a stage can be removed even if the folder's path changes.
+    dir: OwnedFd,
+    source_name: OsString,
+    final_name: OsString,
+    component: String,
+    root: PathBuf,
     stage: String,
 }
 /// How far a commit got, which decides what a failure may clean up.
@@ -523,21 +523,18 @@ impl Attempt {
             };
         }
         let reservation = self.reservation;
-        let dir = &target.authorization.dir;
+        let dir = &target.dir;
         let cleanup = hook("before_cleanup", stage);
         let (reservation, reservation_error) = match (&reservation, &cleanup) {
             (Reservation::None, _) => (ReservationDisposition::NotCreated, None),
             (Reservation::Unknown, _) => (ReservationDisposition::Unknown, None),
             (Reservation::Held(_), Err(_)) => (ReservationDisposition::LeftInPlace, None),
             (Reservation::Held(file), Ok(())) => {
-                match names_empty_reservation(dir, &target.authorization.final_name, file) {
-                    Ok(true) => {
-                        match fs::unlinkat(dir, &target.authorization.final_name, AtFlags::empty())
-                        {
-                            Ok(()) => (ReservationDisposition::Removed, None),
-                            Err(error) => (ReservationDisposition::LeftInPlace, Some(error.into())),
-                        }
-                    }
+                match names_empty_reservation(dir, &target.final_name, file) {
+                    Ok(true) => match fs::unlinkat(dir, &target.final_name, AtFlags::empty()) {
+                        Ok(()) => (ReservationDisposition::Removed, None),
+                        Err(error) => (ReservationDisposition::LeftInPlace, Some(error.into())),
+                    },
                     Ok(false) => (ReservationDisposition::LeftInPlace, None),
                     Err(error) => (ReservationDisposition::Unknown, Some(error)),
                 }
@@ -599,6 +596,7 @@ pub(super) fn copy(
 }
 
 /// One file through all three steps.
+#[cfg(test)]
 pub(super) fn copy_with_hook(
     request: &Request<'_>,
     policy: MetadataPolicy,
@@ -610,7 +608,7 @@ pub(super) fn copy_with_hook(
     let flushed = flush_group(&mut staged);
     let [staged] = staged;
     match flushed {
-        Ok(()) => commit_staged(staged, stop, hook),
+        Ok(()) => commit_staged(staged, request.authorization.folders, stop, hook),
         Err(error) => Err(discard(staged, error, hook)),
     }
 }
@@ -622,6 +620,7 @@ pub(super) fn stage_file(
     stop: Stop<'_>,
     hook: &mut impl FnMut(&str, &File) -> io::Result<()>,
 ) -> Result<Staged, CopyFailure> {
+    let folders = request.authorization.folders;
     let stage_suffix = request.stage.strip_prefix(STAGE_PREFIX);
     let valid_stage = stage_suffix.is_some_and(|suffix| {
         suffix.len() == 32
@@ -641,9 +640,9 @@ pub(super) fn stage_file(
         return Err(io::Error::other("bytes-only metadata policy not acknowledged").into());
     }
     stop.check()?;
-    check_fixture(&request.authorization)?;
+    check_fixture(folders, request.authorization.component)?;
     let initial_entry = fs::statat(
-        &request.authorization.source_dir,
+        folders.source_dir,
         request.source_name,
         AtFlags::SYMLINK_NOFOLLOW,
     )?;
@@ -653,7 +652,7 @@ pub(super) fn stage_file(
         return Err(io::Error::other("unsupported source").into());
     }
     let mut source = File::from(fs::openat(
-        &request.authorization.source_dir,
+        folders.source_dir,
         request.source_name,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
@@ -667,8 +666,8 @@ pub(super) fn stage_file(
     {
         return Err(io::Error::other("source changed").into());
     }
-    let initial_dir = fs::fstat(&request.authorization.dir)?;
-    let capabilities = crate::probe(&request.authorization.root);
+    let initial_dir = fs::fstat(folders.dir)?;
+    let capabilities = crate::probe(request.authorization.root);
     if capabilities.probe_identity != Some((initial_dir.st_dev as u64, initial_dir.st_ino)) {
         return Err(io::Error::other("destination probe identity unavailable or changed").into());
     }
@@ -681,15 +680,21 @@ pub(super) fn stage_file(
         capabilities.max_file_bytes,
     )?;
     stop.check()?;
-    check_fixture(&request.authorization)?;
+    check_fixture(folders, request.authorization.component)?;
+    // Before the stage exists, so that failing here leaves nothing behind.
+    let held_dir = folders.dir.try_clone()?;
     let stage = File::from(fs::openat(
-        &request.authorization.dir,
+        folders.dir,
         request.stage,
         OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_bits_truncate(0o600),
     )?);
     let target = Target {
-        authorization: request.authorization.clone(),
+        dir: held_dir,
+        source_name: request.source_name.to_owned(),
+        final_name: request.final_name.to_owned(),
+        component: request.authorization.component.to_owned(),
+        root: request.authorization.root.to_owned(),
         stage: request.stage.to_owned(),
     };
     let buffer_size = request.buffer_size;
@@ -788,6 +793,7 @@ pub(super) fn discard(
 /// Check everything again and give a flushed copy its final name.
 pub(super) fn commit_staged(
     staged: Staged,
+    folders: Folders<'_>,
     stop: Stop<'_>,
     hook: &mut impl FnMut(&str, &File) -> io::Result<()>,
 ) -> Result<Completed, CopyFailure> {
@@ -801,7 +807,6 @@ pub(super) fn commit_staged(
         progress,
     } = staged;
     let (target, stage) = (&target, &stage);
-    let authorization = &target.authorization;
     let mut attempt = Attempt::new();
     let result: io::Result<Completed> = (|| {
         if !progress.flushed {
@@ -809,11 +814,15 @@ pub(super) fn commit_staged(
         }
         stop.check()?;
         hook("before_commit", stage)?;
-        check_fixture(authorization)?;
-        let held_dir = fs::fstat(&authorization.dir)?;
-        let reopened_dir = fs::open(&authorization.root, DIR_FLAGS, Mode::empty())?;
+        check_fixture(folders, &target.component)?;
+        let held_dir = fs::fstat(&target.dir)?;
+        let current_dir = fs::fstat(folders.dir)?;
+        if held_dir.st_dev != current_dir.st_dev || held_dir.st_ino != current_dir.st_ino {
+            return Err(io::Error::other("destination changed"));
+        }
+        let reopened_dir = fs::open(&target.root, DIR_FLAGS, Mode::empty())?;
         let named_dir = fs::fstat(&reopened_dir)?;
-        let current_capabilities = crate::probe(&authorization.root);
+        let current_capabilities = crate::probe(&target.root);
         if current_capabilities.probe_identity != capabilities.probe_identity
             || current_capabilities.volume_id != capabilities.volume_id
             || !destination_access_allowed(
@@ -828,8 +837,8 @@ pub(super) fn commit_staged(
             return Err(io::Error::other("destination changed"));
         }
         let entry = fs::statat(
-            &authorization.source_dir,
-            &authorization.source_name,
+            folders.source_dir,
+            &target.source_name,
             AtFlags::SYMLINK_NOFOLLOW,
         )?;
         if !same(&initial, &source.metadata()?)
@@ -838,15 +847,11 @@ pub(super) fn commit_staged(
         {
             return Err(io::Error::other("source changed"));
         }
-        if !names_held(&authorization.dir, target.stage.as_ref(), stage)? {
+        if !names_held(&target.dir, target.stage.as_ref(), stage)? {
             return Err(io::Error::other("stage changed"));
         }
         // A final spelling can alias the stage on case-folding filesystems.
-        match fs::statat(
-            &authorization.dir,
-            &authorization.final_name,
-            AtFlags::SYMLINK_NOFOLLOW,
-        ) {
+        match fs::statat(&target.dir, &target.final_name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -869,10 +874,10 @@ pub(super) fn commit_staged(
         let exclusive_rename_available = true;
         let renamed = if exclusive_rename_available {
             fs::renameat_with(
-                &authorization.dir,
+                &target.dir,
                 target.stage.as_str(),
-                &authorization.dir,
-                &authorization.final_name,
+                &target.dir,
+                &target.final_name,
                 RenameFlags::NOREPLACE,
             )
         } else {

@@ -252,13 +252,13 @@ fn shell(script: &str, sources: &[PathBuf], destination: &Path) -> Output {
 #[test]
 fn many_sources_work_with_few_open_files() {
     let (_, source, destination) = setup();
-    let sources: Vec<PathBuf> = (0..120).map(|i| source.join(format!("f{i}"))).collect();
+    let sources: Vec<PathBuf> = (0..200).map(|i| source.join(format!("f{i}"))).collect();
     for path in &sources {
         fs::write(path, b"x").unwrap();
     }
     let output = shell("ulimit -n 40; exec \"$@\"", &sources, &destination);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
-    assert_eq!(entries(&destination).len(), 120);
+    assert_eq!(entries(&destination).len(), 200);
 }
 
 #[test]

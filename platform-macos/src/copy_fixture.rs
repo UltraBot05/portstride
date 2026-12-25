@@ -1,14 +1,13 @@
 //! Private, disposable-only execution experiment. This is not a public copy API.
 use crate::copy_transaction::{
     Authorization, AuthorizationRequest, BUFFER, CommitMethod, CommitState, Completed, CopyFailure,
-    Durability, FailureKind, MetadataPolicy, MetadataProfile, Request, ReservationDisposition,
-    StageDisposition, Staged, Stop, check_limits, commit_staged, discard, flush_group, read_chunk,
-    stage_file, write_chunk,
+    Durability, FailureKind, Folders, MetadataPolicy, MetadataProfile, Request,
+    ReservationDisposition, StageDisposition, Staged, Stop, check_limits, commit_staged, discard,
+    flush_group, read_chunk, stage_file, write_chunk,
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsStr,
     fs::File,
     io::{self, Read, Write},
     os::{fd::OwnedFd, unix::fs::MetadataExt},
@@ -125,7 +124,7 @@ impl Fixture {
         })
     }
 
-    fn authorization(&self) -> io::Result<Authorization> {
+    fn authorization(&self) -> io::Result<Authorization<'_>> {
         self.cleanup_eligible.set(false);
         Authorization::authorize(self.authorization_request())
             .map_err(|error| io::Error::other(format!("{error:?}")))
@@ -142,6 +141,14 @@ impl Fixture {
             root: &self.root,
             final_name: std::ffi::OsStr::new("destination"),
             metadata: MetadataPolicy::BytesOnlyAcknowledged,
+        }
+    }
+
+    fn folders(&self) -> Folders<'_> {
+        Folders {
+            source_dir: &self.dir,
+            dir: &self.dir,
+            parent: &self.parent,
         }
     }
 
@@ -393,12 +400,7 @@ fn provider_copies_between_separate_controlled_directories() {
     request.source_dir = &source.dir;
     request.source = &source.source;
     let authorization = Authorization::authorize(request).unwrap();
-    let request = Request::new(
-        authorization,
-        OsStr::new("source"),
-        OsStr::new("destination"),
-        &destination.stage,
-    );
+    let request = Request::new(authorization, &destination.stage);
     let cancel = std::sync::atomic::AtomicBool::new(false);
     crate::copy_transaction::copy(request, MetadataPolicy::BytesOnlyAcknowledged, &cancel).unwrap();
     assert_eq!(
@@ -418,12 +420,7 @@ fn provider_copies_between_separate_controlled_directories() {
 #[test]
 fn restricted_executor_copies_through_its_normal_entry_point() {
     let fixture = Fixture::new(b"executor").unwrap();
-    let request = Request::new(
-        fixture.authorization().unwrap(),
-        OsStr::new("source"),
-        OsStr::new("destination"),
-        &fixture.stage,
-    );
+    let request = Request::new(fixture.authorization().unwrap(), &fixture.stage);
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let result =
         crate::copy_transaction::copy(request, MetadataPolicy::BytesOnlyAcknowledged, &cancel)
@@ -441,12 +438,7 @@ fn authorization_rejects_source_replaced_before_execution() {
     let authorization = fixture.authorization().unwrap();
     std::fs::rename(fixture.root.join("source"), fixture.root.join("original")).unwrap();
     std::fs::write(fixture.root.join("source"), b"replacement").unwrap();
-    let request = Request::new(
-        authorization,
-        OsStr::new("source"),
-        OsStr::new("destination"),
-        &fixture.stage,
-    );
+    let request = Request::new(authorization, &fixture.stage);
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let failure =
         crate::copy_transaction::copy(request, MetadataPolicy::BytesOnlyAcknowledged, &cancel)
@@ -1147,12 +1139,7 @@ fn failure_reports_written_bytes_without_claiming_flush_or_verification() {
 }
 
 fn staged(fixture: &Fixture) -> Staged {
-    let request = Request::new(
-        fixture.authorization().unwrap(),
-        OsStr::new("source"),
-        OsStr::new("destination"),
-        &fixture.stage,
-    );
+    let request = Request::new(fixture.authorization().unwrap(), &fixture.stage);
     let cancel = AtomicBool::new(false);
     stage_file(
         &request,
@@ -1174,8 +1161,13 @@ fn a_stop_is_told_apart_from_a_user_cancel() {
         flush_group(&mut group).unwrap();
         let [staged] = group;
         let (user, failed) = (AtomicBool::new(user), AtomicBool::new(true));
-        let failure =
-            commit_staged(staged, Stop::new(&user, &failed), &mut |_, _| Ok(())).unwrap_err();
+        let failure = commit_staged(
+            staged,
+            fixture.folders(),
+            Stop::new(&user, &failed),
+            &mut |_, _| Ok(()),
+        )
+        .unwrap_err();
         assert_eq!(failure.kind, expected);
         assert_eq!(failure.staging, StageDisposition::Removed);
         assert!(!fixture.root.join("destination").exists());
@@ -1191,7 +1183,13 @@ fn a_staged_file_has_no_final_name_until_commit() {
     assert!(!fixture.root.join("destination").exists());
     let [staged] = group;
     let cancel = AtomicBool::new(false);
-    let done = commit_staged(staged, Stop::user(&cancel), &mut |_, _| Ok(())).unwrap();
+    let done = commit_staged(
+        staged,
+        fixture.folders(),
+        Stop::user(&cancel),
+        &mut |_, _| Ok(()),
+    )
+    .unwrap();
     assert!(done.progress.flushed);
     assert_eq!(
         std::fs::read(fixture.root.join("destination")).unwrap(),
@@ -1203,8 +1201,13 @@ fn a_staged_file_has_no_final_name_until_commit() {
 fn an_unflushed_copy_is_not_committed() {
     let fixture = Fixture::new(b"source").unwrap();
     let cancel = AtomicBool::new(false);
-    let failure =
-        commit_staged(staged(&fixture), Stop::user(&cancel), &mut |_, _| Ok(())).unwrap_err();
+    let failure = commit_staged(
+        staged(&fixture),
+        fixture.folders(),
+        Stop::user(&cancel),
+        &mut |_, _| Ok(()),
+    )
+    .unwrap_err();
     assert_eq!(failure.cause.to_string(), "copy was not flushed");
     assert_eq!(failure.staging, StageDisposition::Removed);
     assert!(!fixture.root.join("destination").exists());
@@ -1218,7 +1221,13 @@ fn a_source_changed_after_staging_is_not_committed() {
     std::fs::write(fixture.root.join("source"), b"change").unwrap();
     let [staged] = group;
     let cancel = AtomicBool::new(false);
-    let failure = commit_staged(staged, Stop::user(&cancel), &mut |_, _| Ok(())).unwrap_err();
+    let failure = commit_staged(
+        staged,
+        fixture.folders(),
+        Stop::user(&cancel),
+        &mut |_, _| Ok(()),
+    )
+    .unwrap_err();
     assert_eq!(failure.commit, CommitState::NotCommitted);
     assert_eq!(failure.staging, StageDisposition::Removed);
     assert!(!fixture.root.join("destination").exists());
@@ -1726,8 +1735,6 @@ fn fat32_refuses_a_file_one_byte_over_its_limit_before_staging() {
     authorization.source = &source;
     let request = Request::new(
         Authorization::authorize(authorization).unwrap(),
-        OsStr::new("source"),
-        OsStr::new("destination"),
         &fixture.stage,
     );
     let failure = crate::copy_transaction::copy_with_hook(

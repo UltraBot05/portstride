@@ -1,7 +1,15 @@
-//! Sequential orchestration of a planned job, for test fixtures and selected folders.
+//! The steps for one item of a planned job, for test fixtures and selected folders.
+//! [`crate::copy_pool`] decides when each step runs.
+#[cfg(test)]
+use crate::copy_pool::{Context, Limits, run_jobs};
 use crate::{
-    copy_transaction::{self, Authorization, AuthorizationRequest, MetadataPolicy, Request},
-    job_plan::{ItemKind, Plan, occupied, recheck_absent},
+    copy_pool::Hook,
+    copy_transaction::{
+        self, Authorization, AuthorizationRequest, CommitState, CopyFailure, FailureKind, Folders,
+        MetadataPolicy, Request, ReservationDisposition, StageDisposition, Staged, Stop,
+        commit_staged, discard, stage_file,
+    },
+    job_plan::{ItemKind, Plan, PlannedItem, occupied, recheck_absent},
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags, Stat};
 use std::{
@@ -11,7 +19,10 @@ use std::{
     io::{self, Write},
     os::fd::OwnedFd,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
@@ -45,35 +56,108 @@ fn checked_dir(parent: &OwnedFd, name: &OsStr, expected: &Stat) -> io::Result<Ow
     }
     Ok(dir)
 }
+/// Open `path` below `root`, checking each folder against what is expected there.
 fn walk(
     root: &OwnedFd,
     path: &[OsString],
-    expected: &BTreeMap<Vec<OsString>, Stat>,
+    expected: &[Stat],
     check_source: bool,
 ) -> io::Result<OwnedFd> {
+    if path.len() != expected.len() {
+        return Err(io::Error::other("unbound directory"));
+    }
     let mut dir = fs::openat(root, ".", DIR_FLAGS, Mode::empty())?;
-    for i in 0..path.len() {
-        let stat = expected
-            .get(&path[..=i])
-            .ok_or_else(|| io::Error::other("unbound directory"))?;
-        dir = checked_dir(&dir, &path[i], stat)?;
+    for (name, stat) in path.iter().zip(expected) {
+        dir = checked_dir(&dir, name, stat)?;
         if check_source && !source_same(stat, &fs::fstat(&dir)?) {
             return Err(io::Error::other("source directory changed"));
         }
     }
     Ok(dir)
 }
+/// The folders above one item, as they are expected to be found.
+pub(super) struct Chain {
+    source: Vec<Stat>,
+    destination: Vec<Stat>,
+}
+/// Every folder of a job seen so far.
+pub(super) struct Chains {
+    source: BTreeMap<Vec<OsString>, Stat>,
+    destination: BTreeMap<Vec<OsString>, Stat>,
+}
+impl Chains {
+    pub(super) fn new(plan: &Plan) -> Self {
+        Self {
+            source: plan.source_directories().clone(),
+            destination: BTreeMap::new(),
+        }
+    }
+    pub(super) fn of(&self, item: &PlannedItem) -> io::Result<Chain> {
+        fn above(
+            path: &[OsString],
+            known: &BTreeMap<Vec<OsString>, Stat>,
+        ) -> io::Result<Vec<Stat>> {
+            (1..path.len())
+                .map(|depth| {
+                    known
+                        .get(&path[..depth])
+                        .copied()
+                        .ok_or_else(|| io::Error::other("unbound directory"))
+                })
+                .collect()
+        }
+        Ok(Chain {
+            source: above(item.source_path(), &self.source)?,
+            destination: above(item.path(), &self.destination)?,
+        })
+    }
+}
 #[derive(Debug)]
 pub(super) enum Outcome {
     DirectoryCreated,
-    DirectoryCreationUncertain { error: String },
+    DirectoryCreationUncertain {
+        error: String,
+    },
     Committed(copy_transaction::Completed, bool, Option<String>),
     Unsupported(crate::job_plan::UnsupportedKind),
-    Failed { phase: &'static str, error: String },
+    Failed {
+        phase: &'static str,
+        error: String,
+    },
     TransactionFailed(copy_transaction::CopyFailure),
     CancelledTransaction(copy_transaction::CopyFailure),
+    /// Nothing was wrong with this file; another item failed first.
+    Stopped(copy_transaction::CopyFailure),
     Cancelled,
     NotAttempted,
+}
+impl Outcome {
+    pub(super) fn stops_the_job(&self) -> bool {
+        !matches!(
+            self,
+            Self::DirectoryCreated | Self::Unsupported(_) | Self::Committed(_, true, _)
+        )
+    }
+    pub(super) fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed(..))
+    }
+    fn of_failure(failure: CopyFailure) -> Self {
+        match failure.kind {
+            FailureKind::Cancelled => Self::CancelledTransaction(failure),
+            FailureKind::Stopped => Self::Stopped(failure),
+            FailureKind::Error => Self::TransactionFailed(failure),
+        }
+    }
+    /// A defect in Portstride interrupted this item, so what it left is unknown.
+    pub(super) fn crashed(committing: bool) -> Self {
+        let mut failure = CopyFailure::from(io::Error::other("internal error"));
+        failure.staging = StageDisposition::LeftUnidentified;
+        if committing {
+            failure.commit = CommitState::Unknown;
+            failure.reservation = ReservationDisposition::Unknown;
+        }
+        Self::TransactionFailed(failure)
+    }
 }
 fn mkdir_failure(error: rustix::io::Errno) -> Outcome {
     if error == rustix::io::Errno::EXIST {
@@ -89,33 +173,36 @@ fn mkdir_failure(error: rustix::io::Errno) -> Outcome {
 }
 #[derive(Debug)]
 pub(super) struct ItemResult {
-    source_path: Vec<OsString>,
+    pub(super) source_path: Vec<OsString>,
     pub(super) path: Vec<OsString>,
     pub(super) outcome: Outcome,
 }
 #[derive(Debug)]
-enum JobState {
+pub(super) enum JobState {
     Ready,
     Rejected { phase: &'static str, error: String },
     Cancelled,
 }
 #[derive(Debug)]
 pub(super) struct JobResult {
-    state: JobState,
+    pub(super) state: JobState,
     pub(super) outcomes: Vec<ItemResult>,
 }
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Summary {
     directories_created: usize,
     committed: usize,
     failed: usize,
     cancelled: usize,
+    stopped: usize,
     unsupported: usize,
     not_attempted: usize,
     written: u128,
     verified: u128,
     ledger_incomplete: usize,
 }
+#[cfg(test)]
 impl JobResult {
     fn summary(&self) -> Summary {
         let mut summary = Summary::default();
@@ -133,11 +220,13 @@ impl JobResult {
                 Outcome::Failed { .. } | Outcome::DirectoryCreationUncertain { .. } => {
                     summary.failed += 1
                 }
-                Outcome::TransactionFailed(failure) | Outcome::CancelledTransaction(failure) => {
-                    if matches!(item.outcome, Outcome::CancelledTransaction(_)) {
-                        summary.cancelled += 1;
-                    } else {
-                        summary.failed += 1;
+                Outcome::TransactionFailed(failure)
+                | Outcome::CancelledTransaction(failure)
+                | Outcome::Stopped(failure) => {
+                    match item.outcome {
+                        Outcome::CancelledTransaction(_) => summary.cancelled += 1,
+                        Outcome::Stopped(_) => summary.stopped += 1,
+                        _ => summary.failed += 1,
                     }
                     summary.written += u128::from(failure.progress.written);
                     summary.verified += u128::from(failure.progress.verified);
@@ -178,19 +267,14 @@ enum Roots {
     Selected {
         source_path: PathBuf,
         destination_path: PathBuf,
-        destination_parent: OwnedFd,
+        destination_parent: Arc<OwnedFd>,
         destination_name: String,
     },
 }
-/// Bytes of the current file, reported before each write and once it is committed.
-pub(super) struct ItemProgress {
-    pub(super) bytes: u64,
-    pub(super) finished: bool,
-}
 pub(super) struct Job {
     roots: Roots,
-    source: OwnedFd,
-    destination: OwnedFd,
+    source: Arc<OwnedFd>,
+    destination: Arc<OwnedFd>,
     plan: Plan,
     metadata: MetadataPolicy,
 }
@@ -209,52 +293,107 @@ impl FixtureJob {
     fn run(self, cancel: &AtomicBool) -> JobResult {
         self.run_with_hook(cancel, |_, _| Ok(()))
     }
+    /// One worker and no shared flushes: each file is finished before the next.
     fn run_with_hook(
         self,
         cancel: &AtomicBool,
-        hook: impl FnMut(usize, &str) -> io::Result<()>,
+        hook: impl Fn(usize, &str) -> io::Result<()> + Sync,
     ) -> JobResult {
-        Job {
-            roots: Roots::Fixture {
+        let limits = Limits {
+            workers: 1,
+            start: 1,
+            group_files: 1,
+            group_bytes: u64::MAX,
+        };
+        self.run_within(limits, cancel, &|| None, hook)
+    }
+    fn run_within(
+        self,
+        limits: Limits,
+        cancel: &AtomicBool,
+        free_space: &dyn Fn() -> Option<u64>,
+        hook: impl Fn(usize, &str) -> io::Result<()> + Sync,
+    ) -> JobResult {
+        let (root, plan) = (self.root.clone(), self.plan);
+        let mut parts = Some((
+            Roots::Fixture {
                 root: self.root,
                 fixture: self.fixture,
                 manifest: self.manifest,
             },
-            source: self.source,
-            destination: self.destination,
-            plan: self.plan,
-            metadata: self.metadata,
-        }
-        .run_with_hook(cancel, hook, &mut |_| {})
+            self.source,
+            self.destination,
+        ));
+        let context = Context {
+            limits,
+            cancel,
+            hook: &hook,
+            free_space,
+        };
+        run_jobs(
+            vec![(root, plan)],
+            &mut |_, plan| {
+                let (roots, source, destination) = parts.take().unwrap();
+                Ok(Job {
+                    roots,
+                    source: Arc::new(source),
+                    destination: Arc::new(destination),
+                    plan,
+                    metadata: self.metadata,
+                })
+            },
+            &context,
+            &mut |_| {},
+        )
+        .remove(0)
     }
 }
 /// The final component must be UTF-8 because the transaction reopens it by name.
 pub(super) fn folder_name(path: &Path) -> Option<(&Path, &str)> {
     Some((path.parent()?, path.file_name()?.to_str()?))
 }
+/// The destination folder, opened once and shared by every selection.
+pub(super) struct Destination {
+    path: PathBuf,
+    folder: Arc<OwnedFd>,
+    parent: Arc<OwnedFd>,
+    name: String,
+}
+impl Destination {
+    /// `path` must be canonical.
+    pub(super) fn open(path: PathBuf) -> io::Result<Self> {
+        let (parent, name) =
+            folder_name(&path).ok_or_else(|| io::Error::other("unsupported destination folder"))?;
+        Ok(Self {
+            folder: Arc::new(open_dir(&path)?),
+            parent: Arc::new(open_dir(parent)?),
+            name: name.to_owned(),
+            path,
+        })
+    }
+}
+/// The step that failed, and why.
+type StepError = (&'static str, String);
 impl Job {
     /// Both paths must be canonical and name the already opened folders.
     pub(super) fn selected(
         source_path: PathBuf,
-        source: OwnedFd,
-        destination_path: PathBuf,
-        destination: OwnedFd,
+        source: Arc<OwnedFd>,
+        destination: &Destination,
         plan: Plan,
-    ) -> io::Result<Self> {
-        let (parent, name) = folder_name(&destination_path)
-            .ok_or_else(|| io::Error::other("unsupported destination folder"))?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             roots: Roots::Selected {
                 source_path,
-                destination_parent: open_dir(parent)?,
-                destination_name: name.to_owned(),
-                destination_path,
+                destination_parent: Arc::clone(&destination.parent),
+                destination_name: destination.name.clone(),
+                destination_path: destination.path.clone(),
             },
             source,
-            destination,
+            destination: Arc::clone(&destination.folder),
             plan,
             metadata: MetadataPolicy::BytesOnlyAcknowledged,
-        })
+        }
     }
     pub(super) fn plan(&self) -> &Plan {
         &self.plan
@@ -321,10 +460,10 @@ impl Job {
         let identity = stat
             .map(|s| format!("[{},{}]", s.st_dev as u64, s.st_ino))
             .unwrap_or_else(|| "null".to_owned());
-        writeln!(
-            &*manifest,
-            "{{\"event\":\"{event}\",\"path\":\"{path}\",\"identity\":{identity}}}"
-        )?;
+        // One write per line, because several workers may append.
+        let line =
+            format!("{{\"event\":\"{event}\",\"path\":\"{path}\",\"identity\":{identity}}}\n");
+        (&*manifest).write_all(line.as_bytes())?;
         manifest.sync_all()
     }
     fn check_roots(&self) -> io::Result<()> {
@@ -373,20 +512,9 @@ impl Job {
         }
         Ok(())
     }
-    pub(super) fn run(
-        self,
-        cancel: &AtomicBool,
-        progress: &mut dyn FnMut(ItemProgress),
-    ) -> JobResult {
-        self.run_with_hook(cancel, |_, _| Ok(()), progress)
-    }
-    fn run_with_hook(
-        self,
-        cancel: &AtomicBool,
-        mut hook: impl FnMut(usize, &str) -> io::Result<()>,
-        progress: &mut dyn FnMut(ItemProgress),
-    ) -> JobResult {
-        let state = if matches!(self.metadata, MetadataPolicy::Declined) {
+    /// Check a job before its first item.
+    pub(super) fn begin(&self, cancel: &AtomicBool) -> JobState {
+        if matches!(self.metadata, MetadataPolicy::Declined) {
             JobState::Rejected {
                 phase: "authorization",
                 error: "bytes-only metadata acknowledgement required".into(),
@@ -400,280 +528,297 @@ impl Job {
             }
         } else {
             JobState::Ready
-        };
-        if !matches!(state, JobState::Ready) {
-            let outcomes = self
-                .plan
-                .items()
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    let outcome = if index == 0 {
-                        match &state {
-                            JobState::Rejected { phase, error } => Outcome::Failed {
-                                phase,
-                                error: error.clone(),
-                            },
-                            JobState::Cancelled => Outcome::Cancelled,
-                            JobState::Ready => unreachable!(),
-                        }
-                    } else {
-                        Outcome::NotAttempted
-                    };
-                    ItemResult {
-                        source_path: item.source_path().to_vec(),
-                        path: item.path().to_vec(),
-                        outcome,
-                    }
-                })
-                .collect();
-            return JobResult { state, outcomes };
         }
-        let mut outcomes = Vec::with_capacity(self.plan.items().len());
-        let mut source_dirs = self.plan.source_directories().clone();
-        let mut dest_dirs = BTreeMap::new();
-        let mut stopped = false;
-        for (index, item) in self.plan.items().iter().enumerate() {
-            if stopped {
-                outcomes.push(ItemResult {
-                    source_path: item.source_path().to_vec(),
-                    path: item.path().to_vec(),
-                    outcome: Outcome::NotAttempted,
-                });
-                continue;
-            }
-            if cancel.load(Ordering::Relaxed) {
-                outcomes.push(ItemResult {
-                    source_path: item.source_path().to_vec(),
-                    path: item.path().to_vec(),
-                    outcome: Outcome::Cancelled,
-                });
-                stopped = true;
-                continue;
-            }
-            let operation = (|| -> Result<Outcome, (&'static str, String)> {
-                if matches!(self.metadata, MetadataPolicy::Declined) {
-                    return Err((
-                        "authorization",
-                        "bytes-only metadata acknowledgement required".into(),
-                    ));
-                }
-                hook(index, "before_item").map_err(|e| ("before item", e.to_string()))?;
-                self.check_roots()
-                    .map_err(|e| ("revalidate", e.to_string()))?;
-                let (name, parents) = item
-                    .path()
-                    .split_last()
-                    .ok_or(("revalidate", "empty path".into()))?;
-                let (source_name, source_parents) = item
-                    .source_path()
-                    .split_last()
-                    .ok_or(("revalidate", "empty source path".into()))?;
-                let source_parent = walk(&self.source, source_parents, &source_dirs, true)
-                    .map_err(|e| ("source directory", e.to_string()))?;
-                let current = fs::statat(&source_parent, source_name, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|e| ("source", e.to_string()))?;
-                if !source_same(item.stat(), &current) {
-                    return Err(("source", "source changed since planning".into()));
-                }
-                if let ItemKind::Unsupported(reason) = item.kind() {
-                    return Ok(Outcome::Unsupported(reason));
-                }
-                let dest_parent = walk(&self.destination, parents, &dest_dirs, false)
-                    .map_err(|e| ("destination directory", e.to_string()))?;
-                self.check_absent(&dest_parent, name)
-                    .map_err(|e| ("destination mapping", e.to_string()))?;
-                if item.kind() == ItemKind::Directory {
-                    self.record("mkdir_attempt", item.path(), None)
-                        .map_err(|e| ("fixture ledger", e.to_string()))?;
-                    if let Err(error) =
-                        fs::mkdirat(&dest_parent, name, Mode::from_bits_truncate(0o700))
-                    {
-                        return Ok(mkdir_failure(error));
-                    }
-                    if let Err(error) = hook(index, "directory_created") {
-                        return Ok(Outcome::DirectoryCreationUncertain {
-                            error: error.to_string(),
-                        });
-                    }
-                    let created = match fs::statat(&dest_parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(created) => created,
-                        Err(error) => {
-                            return Ok(Outcome::DirectoryCreationUncertain {
-                                error: error.to_string(),
-                            });
-                        }
-                    };
-                    if created.st_uid != rustix::process::geteuid().as_raw()
-                        || created.st_mode & 0o022 != 0
-                    {
-                        return Ok(Outcome::DirectoryCreationUncertain {
-                            error: "other users can write to the new folder".into(),
-                        });
-                    }
-                    // Cleared before anything is created inside, so nothing inherits it.
-                    if let Err(error) = checked_dir(&dest_parent, name, &created)
-                        .and_then(|folder| crate::acl::clear(&folder))
-                    {
-                        return Ok(Outcome::DirectoryCreationUncertain {
-                            error: error.to_string(),
-                        });
-                    }
-                    if let Err(error) =
-                        self.record("directory_created", item.path(), Some(&created))
-                    {
-                        return Ok(Outcome::DirectoryCreationUncertain {
-                            error: error.to_string(),
-                        });
-                    }
-                    source_dirs.insert(item.path().to_vec(), *item.stat());
-                    dest_dirs.insert(item.path().to_vec(), created);
-                    return Ok(Outcome::DirectoryCreated);
-                }
-                let source = File::from(
-                    fs::openat(
-                        &source_parent,
-                        source_name,
-                        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )
-                    .map_err(|e| ("open source", e.to_string()))?,
-                );
-                if !source_same(
-                    item.stat(),
-                    &fs::fstat(&source).map_err(|e| ("open source", e.to_string()))?,
-                ) {
-                    return Err(("open source", "source changed since planning".into()));
-                }
-                let dest_path = parents
-                    .iter()
-                    .fold(self.destination_path(), |path, part| path.join(part));
-                let (root_parent, root_name) = self.destination_parent();
-                let component = if let Some(last) = parents.last() {
-                    last.to_str()
-                        .ok_or(("destination", "invalid component".into()))?
-                } else {
-                    root_name
-                };
-                let grandparent = if parents.is_empty() {
-                    fs::openat(root_parent, ".", DIR_FLAGS, Mode::empty())
-                        .map_err(|e| ("destination", e.to_string()))?
-                } else {
-                    walk(
-                        &self.destination,
-                        &parents[..parents.len() - 1],
-                        &dest_dirs,
-                        false,
-                    )
-                    .map_err(|e| ("destination", e.to_string()))?
-                };
-                let auth = Authorization::authorize(AuthorizationRequest {
-                    source_dir: &source_parent,
-                    source: &source,
-                    source_name,
-                    dir: &dest_parent,
-                    parent: &grandparent,
-                    component,
-                    root: &dest_path,
-                    final_name: name,
-                    metadata: self.metadata,
-                })
-                .map_err(|e| ("authorize file", format!("{e:?}")))?;
-                let mut nonce = [0u8; 16];
-                getrandom::getrandom(&mut nonce).map_err(|e| ("staging name", e.to_string()))?;
-                let stage = format!(
-                    ".portstride-{}",
-                    nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                );
-                self.record("file_attempt", item.path(), None)
-                    .map_err(|e| ("fixture ledger", e.to_string()))?;
-                let request = Request::new(auth, source_name, name, &stage);
-                let ledger_complete = std::cell::Cell::new(false);
-                let observer_error = std::cell::RefCell::new(None);
-                match copy_transaction::copy_with_hook(
-                    &request,
-                    self.metadata,
-                    cancel,
-                    &mut |phase, stage_file| {
-                        let observation: io::Result<()> = (|| {
-                            hook(index, phase)?;
-                            if phase == "before_write" {
-                                let bytes = u64::try_from(fs::fstat(stage_file)?.st_size)
-                                    .unwrap_or_default();
-                                progress(ItemProgress {
-                                    bytes,
-                                    finished: false,
-                                });
-                            }
-                            if matches!(phase, "stage_created" | "reserved" | "committed") {
-                                let identity = fs::fstat(stage_file)?;
-                                let mut ledger_path = parents.to_vec();
-                                ledger_path.push(if phase == "stage_created" {
-                                    OsString::from(&stage)
-                                } else {
-                                    name.to_os_string()
-                                });
-                                self.record(phase, &ledger_path, Some(&identity))?;
-                            }
-                            if phase == "before_commit" {
-                                self.check_roots()?;
-                                walk(&self.source, source_parents, &source_dirs, true)?;
-                                let current_destination =
-                                    walk(&self.destination, parents, &dest_dirs, false)?;
-                                self.check_absent(&current_destination, name)?;
-                            }
-                            Ok(())
-                        })();
-                        if phase == "committed" {
-                            match &observation {
-                                Ok(()) => ledger_complete.set(true),
-                                Err(error) => {
-                                    *observer_error.borrow_mut() = Some(error.to_string())
-                                }
-                            }
-                        }
-                        observation
-                    },
-                ) {
-                    Ok(done) => Ok(Outcome::Committed(
-                        done,
-                        ledger_complete.get(),
-                        observer_error.into_inner(),
-                    )),
-                    Err(error) if error.kind == copy_transaction::FailureKind::Cancelled => {
-                        Ok(Outcome::CancelledTransaction(error))
-                    }
-                    Err(error) => Ok(Outcome::TransactionFailed(error)),
-                }
-            })();
-            let outcome = match operation {
-                Ok(result) => result,
-                Err((phase, error)) => Outcome::Failed { phase, error },
-            };
-            if matches!(
-                outcome,
-                Outcome::Failed { .. }
-                    | Outcome::DirectoryCreationUncertain { .. }
-                    | Outcome::TransactionFailed(_)
-                    | Outcome::CancelledTransaction(_)
-                    | Outcome::Committed(_, false, _)
-                    | Outcome::Cancelled
-            ) {
-                stopped = true;
-            }
-            if let Outcome::Committed(done, ..) = &outcome {
-                progress(ItemProgress {
-                    bytes: done.progress.verified,
-                    finished: true,
-                });
-            }
-            outcomes.push(ItemResult {
-                source_path: item.source_path().to_vec(),
-                path: item.path().to_vec(),
-                outcome,
+    }
+    /// Check an item and open the source folder that holds it.
+    fn check_item(
+        &self,
+        index: usize,
+        chain: &Chain,
+        hook: Hook<'_>,
+    ) -> Result<OwnedFd, StepError> {
+        let item = &self.plan.items()[index];
+        if matches!(self.metadata, MetadataPolicy::Declined) {
+            return Err((
+                "authorization",
+                "bytes-only metadata acknowledgement required".into(),
+            ));
+        }
+        hook(index, "before_item").map_err(|e| ("before item", e.to_string()))?;
+        self.check_roots()
+            .map_err(|e| ("revalidate", e.to_string()))?;
+        let (source_name, source_parents) = item
+            .source_path()
+            .split_last()
+            .ok_or(("revalidate", "empty source path".into()))?;
+        let source_parent = walk(&self.source, source_parents, &chain.source, true)
+            .map_err(|e| ("source directory", e.to_string()))?;
+        let current = fs::statat(&source_parent, source_name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| ("source", e.to_string()))?;
+        if !source_same(item.stat(), &current) {
+            return Err(("source", "source changed since planning".into()));
+        }
+        Ok(source_parent)
+    }
+    /// Create a folder, or report an item that is never copied.
+    pub(super) fn finish_without_copying(
+        &self,
+        index: usize,
+        chains: &mut Chains,
+        hook: Hook<'_>,
+    ) -> Outcome {
+        self.create_folder(index, chains, hook)
+            .unwrap_or_else(|(phase, error)| Outcome::Failed { phase, error })
+    }
+    fn create_folder(
+        &self,
+        index: usize,
+        chains: &mut Chains,
+        hook: Hook<'_>,
+    ) -> Result<Outcome, StepError> {
+        let item = &self.plan.items()[index];
+        let chain = chains
+            .of(item)
+            .map_err(|e| ("source directory", e.to_string()))?;
+        self.check_item(index, &chain, hook)?;
+        if let ItemKind::Unsupported(reason) = item.kind() {
+            return Ok(Outcome::Unsupported(reason));
+        }
+        let (name, parents) = item
+            .path()
+            .split_last()
+            .ok_or(("revalidate", "empty path".into()))?;
+        let dest_parent = walk(&self.destination, parents, &chain.destination, false)
+            .map_err(|e| ("destination directory", e.to_string()))?;
+        self.check_absent(&dest_parent, name)
+            .map_err(|e| ("destination mapping", e.to_string()))?;
+        self.record("mkdir_attempt", item.path(), None)
+            .map_err(|e| ("fixture ledger", e.to_string()))?;
+        if let Err(error) = fs::mkdirat(&dest_parent, name, Mode::from_bits_truncate(0o700)) {
+            return Ok(mkdir_failure(error));
+        }
+        if let Err(error) = hook(index, "directory_created") {
+            return Ok(Outcome::DirectoryCreationUncertain {
+                error: error.to_string(),
             });
         }
-        JobResult { state, outcomes }
+        let created = match fs::statat(&dest_parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(created) => created,
+            Err(error) => {
+                return Ok(Outcome::DirectoryCreationUncertain {
+                    error: error.to_string(),
+                });
+            }
+        };
+        if created.st_uid != rustix::process::geteuid().as_raw() || created.st_mode & 0o022 != 0 {
+            return Ok(Outcome::DirectoryCreationUncertain {
+                error: "other users can write to the new folder".into(),
+            });
+        }
+        // Cleared before anything is created inside, so nothing inherits it.
+        if let Err(error) =
+            checked_dir(&dest_parent, name, &created).and_then(|folder| crate::acl::clear(&folder))
+        {
+            return Ok(Outcome::DirectoryCreationUncertain {
+                error: error.to_string(),
+            });
+        }
+        if let Err(error) = self.record("directory_created", item.path(), Some(&created)) {
+            return Ok(Outcome::DirectoryCreationUncertain {
+                error: error.to_string(),
+            });
+        }
+        chains.source.insert(item.path().to_vec(), *item.stat());
+        chains.destination.insert(item.path().to_vec(), created);
+        Ok(Outcome::DirectoryCreated)
+    }
+    /// The folder that holds the item's folder, and the latter's name in it.
+    fn destination_above<'a>(
+        &'a self,
+        parents: &'a [OsString],
+        chain: &Chain,
+    ) -> io::Result<(OwnedFd, &'a str)> {
+        let Some((last, above)) = parents.split_last() else {
+            let (parent, name) = self.destination_parent();
+            return Ok((fs::openat(parent, ".", DIR_FLAGS, Mode::empty())?, name));
+        };
+        let name = last
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid component"))?;
+        let expected = &chain.destination[..above.len()];
+        Ok((walk(&self.destination, above, expected, false)?, name))
+    }
+    /// Copy a file's bytes to a temporary file and compare them. `written` receives
+    /// the bytes written so far.
+    pub(super) fn stage_item(
+        &self,
+        index: usize,
+        chain: &Chain,
+        stop: Stop<'_>,
+        hook: Hook<'_>,
+        written: &dyn Fn(u64),
+    ) -> Result<Staged, Outcome> {
+        self.stage_checked(index, chain, stop, hook, written)
+            .unwrap_or_else(|(phase, error)| Err(Outcome::Failed { phase, error }))
+    }
+    fn stage_checked(
+        &self,
+        index: usize,
+        chain: &Chain,
+        stop: Stop<'_>,
+        hook: Hook<'_>,
+        written: &dyn Fn(u64),
+    ) -> Result<Result<Staged, Outcome>, StepError> {
+        let item = &self.plan.items()[index];
+        let source_parent = self.check_item(index, chain, hook)?;
+        let source_name = item
+            .source_path()
+            .last()
+            .ok_or(("revalidate", "empty source path".into()))?;
+        let (name, parents) = item
+            .path()
+            .split_last()
+            .ok_or(("revalidate", "empty path".into()))?;
+        let dest_parent = walk(&self.destination, parents, &chain.destination, false)
+            .map_err(|e| ("destination directory", e.to_string()))?;
+        self.check_absent(&dest_parent, name)
+            .map_err(|e| ("destination mapping", e.to_string()))?;
+        let source = File::from(
+            fs::openat(
+                &source_parent,
+                source_name,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| ("open source", e.to_string()))?,
+        );
+        if !source_same(
+            item.stat(),
+            &fs::fstat(&source).map_err(|e| ("open source", e.to_string()))?,
+        ) {
+            return Err(("open source", "source changed since planning".into()));
+        }
+        let dest_path = parents
+            .iter()
+            .fold(self.destination_path(), |path, part| path.join(part));
+        let (grandparent, component) = self
+            .destination_above(parents, chain)
+            .map_err(|e| ("destination", e.to_string()))?;
+        let auth = Authorization::authorize(AuthorizationRequest {
+            source_dir: &source_parent,
+            source: &source,
+            source_name,
+            dir: &dest_parent,
+            parent: &grandparent,
+            component,
+            root: &dest_path,
+            final_name: name,
+            metadata: self.metadata,
+        })
+        .map_err(|e| ("authorize file", format!("{e:?}")))?;
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce).map_err(|e| ("staging name", e.to_string()))?;
+        let stage = format!(
+            ".portstride-{}",
+            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        self.record("file_attempt", item.path(), None)
+            .map_err(|e| ("fixture ledger", e.to_string()))?;
+        let staged = stage_file(
+            &Request::new(auth, &stage),
+            self.metadata,
+            stop,
+            &mut |phase, stage_file| {
+                hook(index, phase)?;
+                if phase == "before_write" {
+                    let size = fs::fstat(stage_file)?.st_size;
+                    written(u64::try_from(size).unwrap_or_default());
+                }
+                if phase == "stage_created" {
+                    let mut path = parents.to_vec();
+                    path.push(OsString::from(&stage));
+                    self.record(phase, &path, Some(&fs::fstat(stage_file)?))?;
+                }
+                Ok(())
+            },
+        );
+        Ok(staged.map_err(Outcome::of_failure))
+    }
+    /// Give a flushed file its final name, after checking its surroundings again.
+    pub(super) fn commit_item(
+        &self,
+        index: usize,
+        chain: &Chain,
+        staged: Staged,
+        stop: Stop<'_>,
+        hook: Hook<'_>,
+    ) -> Outcome {
+        let item = &self.plan.items()[index];
+        let open = || -> io::Result<_> {
+            let (name, parents) = item
+                .path()
+                .split_last()
+                .ok_or_else(|| io::Error::other("empty path"))?;
+            let source_parents = &item.source_path()[..item.source_path().len() - 1];
+            hook(index, "before_commit")?;
+            self.check_roots()?;
+            let source_dir = walk(&self.source, source_parents, &chain.source, true)?;
+            let dir = walk(&self.destination, parents, &chain.destination, false)?;
+            self.check_absent(&dir, name)?;
+            let (parent, _) = self.destination_above(parents, chain)?;
+            Ok((source_dir, dir, parent))
+        };
+        let (source_dir, dir, parent) = match open() {
+            Ok(folders) => folders,
+            Err(error) => {
+                return Outcome::of_failure(discard(staged, error, &mut |phase, _| {
+                    hook(index, phase)
+                }));
+            }
+        };
+        let folders = Folders {
+            source_dir: &source_dir,
+            dir: &dir,
+            parent: &parent,
+        };
+        let mut recorded = false;
+        let mut ledger_error = None;
+        let result = commit_staged(staged, folders, stop, &mut |phase, stage_file| {
+            // Already called, before the folders were opened again.
+            if phase == "before_commit" {
+                return Ok(());
+            }
+            let observation = hook(index, phase).and_then(|()| {
+                if matches!(phase, "reserved" | "committed") {
+                    self.record(phase, item.path(), Some(&fs::fstat(stage_file)?))?;
+                }
+                Ok(())
+            });
+            if phase == "committed" {
+                match &observation {
+                    Ok(()) => recorded = true,
+                    Err(error) => ledger_error = Some(error.to_string()),
+                }
+            }
+            observation
+        });
+        match result {
+            Ok(done) => Outcome::Committed(done, recorded, ledger_error),
+            Err(failure) => Outcome::of_failure(failure),
+        }
+    }
+    /// Remove a staged file whose group could not be flushed, or was cancelled.
+    pub(super) fn discard_item(
+        &self,
+        staged: Staged,
+        stop: Stop<'_>,
+        error: &io::Error,
+    ) -> Outcome {
+        let cause = match stop.check() {
+            Err(stopped) => stopped,
+            Ok(()) => io::Error::other(format!("saving to the drive failed: {error}")),
+        };
+        Outcome::of_failure(discard(staged, cause, &mut |_, _| Ok(())))
     }
 }
 #[cfg(test)]
@@ -714,7 +859,7 @@ mod fixtures;
 mod tests {
     use super::*;
     use crate::job_plan::{NameBehavior, plan_files};
-    const CONVENTIONAL: NameBehavior = NameBehavior::FixtureConventionalAssumption;
+    pub(super) const CONVENTIONAL: NameBehavior = NameBehavior::FixtureConventionalAssumption;
     use std::{ffi::OsString, io::Write, sync::atomic::AtomicBool};
 
     fn record_fixture_entry(root: &Path, path: &Path, kind: &str, identity: &Stat) {
@@ -724,7 +869,7 @@ mod tests {
         writeln!(manifest, "{{\"event\":\"fixture_created\",\"path\":\"{relative}\",\"type\":\"{kind}\",\"identity\":[{},{}]}}", identity.st_dev as u64, identity.st_ino).unwrap();
         manifest.sync_all().unwrap();
     }
-    fn create_fixture_dir(root: &Path, path: &Path) {
+    pub(super) fn create_fixture_dir(root: &Path, path: &Path) {
         let parent = open_dir(path.parent().unwrap()).unwrap();
         let name = path.file_name().unwrap();
         fs::mkdirat(&parent, name, Mode::from_bits_truncate(0o700)).unwrap();
@@ -732,7 +877,7 @@ mod tests {
         let dir = checked_dir(&parent, name, &named).unwrap();
         record_fixture_entry(root, path, "directory", &fs::fstat(&dir).unwrap());
     }
-    fn create_fixture_file(root: &Path, path: &Path, bytes: impl AsRef<[u8]>) {
+    pub(super) fn create_fixture_file(root: &Path, path: &Path, bytes: impl AsRef<[u8]>) {
         let parent = open_dir(path.parent().unwrap()).unwrap();
         let file = fs::openat(
             &parent,
@@ -785,7 +930,7 @@ mod tests {
         file.set_len(0)?;
         file.write_all(bytes)
     }
-    fn setup() -> (PathBuf, OwnedFd, OwnedFd) {
+    pub(super) fn setup() -> (PathBuf, OwnedFd, OwnedFd) {
         use std::os::unix::fs::PermissionsExt;
         let root = fixtures::fixture();
         create_fixture_dir(&root, &root.join("source"));
@@ -1864,3 +2009,7 @@ mod tests {
         writeln!(manifest, "{{\"cleanup\":\"manual review required\"}}").unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "copy_pool_tests.rs"]
+mod pool_tests;

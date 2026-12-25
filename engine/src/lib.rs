@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+pub mod schedule;
+
 use serde::Serialize;
 use std::{
     collections::BTreeMap,

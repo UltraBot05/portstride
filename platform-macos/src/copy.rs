@@ -1,26 +1,36 @@
 //! Copy selected files and folders into one destination folder.
 //!
 //! [`prepare`] checks everything it can without writing. Running the prepared copy
-//! then commits verified files one at a time and stops at the first failure. Only
+//! then copies and verifies files, and stops at the first failure. Only
 //! file contents are copied. Nothing is overwritten, moved or deleted, except the
 //! copier's own temporary files.
 use crate::{
-    copy_orchestrator::{ItemResult, Job, Outcome, folder_name, open_dir},
+    copy_orchestrator::{Destination, ItemResult, Job, Outcome, folder_name, open_dir},
+    copy_pool::{Context, Limits, run_jobs},
     copy_transaction::{
         CommitMethod, CommitState, CopyFailure, ReservationDisposition, StageDisposition,
     },
     job_plan::{ItemKind, NameBehavior, Plan, PlanError, UnsupportedKind, plan_selection},
 };
-use portstride_engine::Capabilities;
+use portstride_engine::{
+    Capabilities,
+    schedule::{Device, Workload, choose},
+};
 use rustix::fs;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
     io,
-    os::unix::fs::MetadataExt,
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+/// Files share one full flush of the drive until they hold this many bytes.
+const GROUP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Why a copy was refused. Nothing has been written.
 #[derive(Debug)]
@@ -75,6 +85,8 @@ pub enum Status {
     MetadataNotCopied,
     Failed(String),
     Cancelled,
+    /// Given up because another item failed.
+    Stopped,
     NotAttempted,
 }
 #[derive(Debug)]
@@ -354,6 +366,10 @@ fn describe(result: ItemResult) -> Item {
             left = residue(&failure);
             Status::Cancelled
         }
+        Outcome::Stopped(failure) => {
+            left = residue(&failure);
+            Status::Stopped
+        }
         Outcome::Cancelled => Status::Cancelled,
         Outcome::NotAttempted => Status::NotAttempted,
     };
@@ -376,59 +392,81 @@ fn untouched(plan: &Plan) -> Vec<Item> {
 }
 
 impl Prepared {
-    /// Copy sequentially. Setting `cancel` stops before the next commit.
+    /// Copy the prepared items. Setting `cancel` stops before the next commit.
     pub fn run(
         self,
         _: MetadataLossAccepted,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(Progress),
     ) -> Report {
-        let mut items: Vec<Item> = Vec::new();
-        let mut done = Progress {
-            files_done: 0,
-            bytes_done: 0,
-        };
-        let mut stopped = false;
-        for (parent, plan) in self.selections {
-            if stopped {
-                items.extend(untouched(&plan));
-                continue;
+        let destination = match Destination::open(self.destination.clone()) {
+            Ok(destination) => destination,
+            Err(error) => {
+                let mut items: Vec<Item> = self
+                    .selections
+                    .iter()
+                    .flat_map(|(_, plan)| untouched(plan))
+                    .collect();
+                if let Some(first) = items.first_mut() {
+                    first.status = Status::Failed(format!("open folders: {error}"));
+                }
+                return Report { items };
             }
-            let mut unopened = untouched(&plan);
-            let job = open_dir(&parent).and_then(|source| {
-                let destination = open_dir(&self.destination)?;
-                Job::selected(parent, source, self.destination.clone(), destination, plan)
-            });
-            let job = match job {
-                Ok(job) => job,
-                Err(error) => {
-                    if let Some(first) = unopened.first_mut() {
-                        first.status = Status::Failed(format!("open folders: {error}"));
-                    }
-                    items.extend(unopened);
-                    stopped = true;
-                    continue;
-                }
-            };
-            let result = job.run(cancel, &mut |item| {
+        };
+        let open_files = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+            .current
+            .unwrap_or(u64::MAX);
+        let work = Workload {
+            files: self.files,
+            bytes: self.bytes,
+        };
+        // The drives are not examined yet, so one file is copied at a time.
+        let strategy = choose(
+            &work,
+            &Device::unknown(),
+            &Device::unknown(),
+            open_files,
+            None,
+        );
+        // Files selected one by one usually share a folder, which then stays open.
+        let mut last: Option<(PathBuf, Arc<OwnedFd>)> = None;
+        let context = Context {
+            limits: Limits {
+                workers: strategy.max,
+                start: strategy.start,
+                group_files: strategy.group_files,
+                group_bytes: GROUP_BYTES,
+            },
+            cancel,
+            hook: &|_, _| Ok(()),
+            free_space: &|| crate::probe(&self.destination).available_bytes,
+        };
+        let results = run_jobs(
+            self.selections,
+            &mut |parent, plan| {
+                let source = match &last {
+                    Some((path, folder)) if *path == parent => Arc::clone(folder),
+                    _ => match open_dir(&parent) {
+                        Ok(folder) => Arc::new(folder),
+                        Err(error) => return Err(Box::new((error, plan))),
+                    },
+                };
+                last = Some((parent.clone(), Arc::clone(&source)));
+                Ok(Job::selected(parent, source, &destination, plan))
+            },
+            &context,
+            &mut |state| {
                 progress(Progress {
-                    files_done: done.files_done,
-                    bytes_done: done.bytes_done + item.bytes,
-                });
-                if item.finished {
-                    done.files_done += 1;
-                    done.bytes_done += item.bytes;
-                }
-            });
-            let before = items.len();
-            items.extend(result.outcomes.into_iter().map(describe));
-            stopped = items[before..].iter().any(|item| {
-                matches!(
-                    item.status,
-                    Status::Failed(_) | Status::Cancelled | Status::NotAttempted
-                )
-            });
-        }
+                    files_done: state.files_done,
+                    bytes_done: state.bytes_done,
+                })
+            },
+        );
+        let items = results
+            .into_iter()
+            .flat_map(|result| result.outcomes)
+            .map(describe)
+            .collect();
         Report { items }
     }
 }
