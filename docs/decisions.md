@@ -16,7 +16,7 @@ The central rule: **a file under its real name must be complete and verified, an
 | --- | --- | --- |
 | M0 | `inspect`: read-only checks, plus test-data and scan-timing tools | Open: read-only checks accepted; copy timings wait until M4 ends or M5 starts |
 | M1 | `copy`: safe, sequential, verified copying | [Accepted](m1-acceptance-review.md) on 2026-12-23 |
-| M2 | Copying several files at once within one job, tuned to the drive | Built and [measured](m2-benchmark.md); [disk tests and acceptance](m2-acceptance-review.md) remain |
+| M2 | Copying several files at once within one job, tuned to the drive | [Accepted](m2-acceptance-review.md) on 2026-12-26 |
 | M3 | Journal, pause and resume, retry, conflict choices, metadata | Not started |
 | M4–M6 | Native macOS app: alpha, beta, stable | Not started |
 | M7–M8 | Native Windows app: alpha, stable | Not started |
@@ -288,6 +288,7 @@ Full flushes compared with `fsync`, per 4 KiB file on the internal drive:
 - Whether M0's "CLI job manifest" from the roadmap is met by the `inspect` JSON report or needs its own format.
 - Whether to offer a faster, less strict verification level.
 - Whether shared USB drive folders should be allowed with a warning.
+- Why tiny files gain little on exFAT, and whether its final step can be made cheaper without weakening it.
 
 ## Interview questions
 
@@ -339,3 +340,4 @@ Physical drives, unplugging, power loss, a disk that fills up during a copy, net
 | 2026-12-26 | M2 passed on a disposable exFAT image with 8 workers |
 | 2026-12-26 | The `copy` command passed on a disposable FAT32 image, with M2 and 8 workers |
 | 2026-12-26 | First physical external drive: all copies matched; tiny files on exFAT gained only 1.6 times, to be examined later |
+| 2026-12-26 | M2 accepted |

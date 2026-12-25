@@ -1,6 +1,6 @@
 # M2 plan: copy several files at once
 
-**Status: approved on 2026-12-25 with its three recommended choices. Disk images, an external drive and publishing each need separate approval.**
+**Status: carried out and [accepted](m2-acceptance-review.md) on 2026-12-26.**
 
 **Goal:** make folders with many files copy faster, without weakening any M1 safety rule and without slowing down single large files.
 

@@ -1,6 +1,6 @@
 # M2 acceptance review
 
-**Not accepted yet.** The code, tests, benchmark, independent review runs on exFAT and FAT32 images and one external drive are done. The owner has not accepted it yet.
+**The owner accepted M2 with the limits below on 2026-12-26.** This is not a claim of readiness for general use. Acceptance does not start M3.
 
 Reviewed on 2026-12-25 against the [plan](m2-plan.md).
 
