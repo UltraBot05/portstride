@@ -619,3 +619,41 @@ fn an_impossible_number_of_workers_is_refused() {
         assert!(entries(&destination).is_empty());
     }
 }
+
+#[test]
+fn interrupting_several_workers_leaves_only_complete_files() {
+    let (_, source, destination) = setup();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    for number in 0..200u8 {
+        fs::write(folder.join(format!("f{number}")), vec![number; 2 << 20]).unwrap();
+    }
+    let child = command(&[&folder], &destination)
+        .args(["--accept-metadata-loss", "--workers", "8"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let copied = destination.join("folder");
+    let start = Instant::now();
+    // Wait for the first saved files, while many others are in progress.
+    while !copied.join("f0").exists() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let pid = child.id().to_string();
+    let killed = Command::new("/bin/kill").args(["-TERM", &pid]).status();
+    assert!(killed.unwrap().success());
+    let output = child.wait_with_output().unwrap();
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(3), "{said}");
+    assert!(said.contains("Stopped at your request."), "{said}");
+    for number in 0..200u8 {
+        let name = format!("f{number}");
+        match fs::read(copied.join(&name)) {
+            Ok(bytes) => assert!(bytes == vec![number; 2 << 20], "{name}"),
+            Err(_) => assert!(said.contains(&format!("folder/{name}\"")), "{name}: {said}"),
+        }
+    }
+    assert!(entries(&copied).iter().all(|name| name.starts_with('f')));
+}

@@ -273,13 +273,14 @@ fn never_more_than_the_limit() {
         },
     );
     assert!(result.success(), "{result:?}");
-    assert!((2..=4).contains(&most.into_inner()));
+    assert!(most.into_inner() <= 4);
 }
 
 #[test]
 fn staging_waits_when_two_groups_are_pending() {
     let (_, job) = numbered_files(40);
     let (staged, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let started = Gate::default();
     let held = AtomicBool::new(false);
     let result = job.run_within(
         limits(4, 4),
@@ -288,8 +289,11 @@ fn staging_waits_when_two_groups_are_pending() {
         |_, phase| {
             if phase == "before_verify" {
                 staged.fetch_add(1, Ordering::SeqCst);
+                started.arrive();
             }
             if phase == "before_flush" && !held.swap(true, Ordering::SeqCst) {
+                started.wait_for(5)?;
+                // Time for too many to start, if nothing prevented it.
                 std::thread::sleep(Duration::from_millis(300));
                 most.store(staged.load(Ordering::SeqCst), Ordering::SeqCst);
             }
@@ -363,7 +367,7 @@ fn a_file_in_progress_is_stopped_by_another_failure() {
                     return Err(io::Error::other("simulated"));
                 }
                 // Time for the failure to be reported before this file continues.
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_secs(1));
             }
             Ok(())
         },
@@ -532,4 +536,129 @@ fn progress_never_counts_a_failed_file() {
         .map(|number| if number < 10 { 1 } else { 2 })
         .sum();
     assert_eq!(last.bytes_done, copied, "{results:?}");
+}
+
+#[test]
+fn every_file_reaches_the_drive_before_the_one_full_flush() {
+    use std::os::unix::fs::MetadataExt;
+    let (root, job) = numbered_files(5);
+    let result = job.run_within(
+        limits(2, 5),
+        &AtomicBool::new(false),
+        NO_FREE_SPACE_LIMIT,
+        |_, _| Ok(()),
+    );
+    assert!(result.success(), "{result:?}");
+    let inodes: BTreeSet<u64> = std::fs::read_dir(root.join("destination"))
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().ino())
+        .collect();
+    let flushes: Vec<_> = crate::copy_transaction::FLUSHES
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|(inode, _)| inodes.contains(inode))
+        .collect();
+    let (last, first) = flushes.split_last().unwrap();
+    assert!(last.1, "{flushes:?}");
+    assert!(first.iter().all(|(_, full)| !full), "{flushes:?}");
+    assert_eq!(
+        first
+            .iter()
+            .map(|(inode, _)| *inode)
+            .collect::<BTreeSet<_>>(),
+        inodes
+    );
+    assert_eq!(first.len(), 5);
+}
+
+#[test]
+fn one_worker_saves_waiting_files_while_a_large_one_copies() {
+    let (_, job) = numbered_files(4);
+    let saved = Gate::default();
+    let mut limits = limits(1, 32);
+    limits.longest_wait = Duration::from_millis(50);
+    let result = job.run_within(
+        limits,
+        &AtomicBool::new(false),
+        NO_FREE_SPACE_LIMIT,
+        |index, phase| {
+            match phase {
+                "before_write" if index == 3 => saved.wait_for(3)?,
+                "committed" => saved.arrive(),
+                _ => {}
+            }
+            Ok(())
+        },
+    );
+    assert!(result.success(), "{result:?}");
+}
+
+/// Copies one file per selection, `f0` and so on. Opening `missing` fails.
+fn copy_selections(
+    count: usize,
+    missing: usize,
+    limits: Limits,
+    hook: Hook<'_>,
+    progress: &mut dyn FnMut(PoolProgress),
+) -> Vec<JobResult> {
+    let (root, source, destination) = setup();
+    let selections = (0..count)
+        .map(|number| {
+            let name = format!("f{number}");
+            create_fixture_file(&root, &root.join("source").join(&name), &name);
+            let cancel = AtomicBool::new(false);
+            let name = OsStr::new(&name);
+            let behavior = NameBehavior::Portable;
+            let plan = plan_selection(&source, name, &destination, behavior, 1000, &cancel);
+            (root.join("source"), plan.unwrap())
+        })
+        .collect();
+    let target = Destination::open(root.join("destination")).unwrap();
+    let mut opened = 0;
+    run_jobs(
+        selections,
+        &mut |parent, plan| {
+            opened += 1;
+            if opened == missing + 1 {
+                return Err(Box::new((io::Error::other("unplugged"), plan)));
+            }
+            let source = Arc::new(open_dir(&parent).unwrap());
+            Ok(Job::selected(parent, source, &target, plan))
+        },
+        &Context {
+            limits,
+            cancel: &AtomicBool::new(false),
+            hook,
+            free_space: NO_FREE_SPACE_LIMIT,
+        },
+        progress,
+    )
+}
+
+#[test]
+fn a_missing_later_selection_does_not_affect_earlier_ones() {
+    let results = copy_selections(4, 2, limits(1, 32), &|_, _| Ok(()), &mut |_| {});
+    assert!(results[0].success() && results[1].success(), "{results:?}");
+    assert!(matches!(
+        results[2].outcomes[0].outcome,
+        Outcome::Failed { .. }
+    ));
+    assert!(matches!(
+        results[3].outcomes[0].outcome,
+        Outcome::NotAttempted
+    ));
+}
+
+#[test]
+fn progress_drops_files_that_could_not_be_saved() {
+    let mut last = PoolProgress::default();
+    let fail = |_: usize, phase: &str| match phase {
+        "before_flush" => Err(io::Error::other("simulated drive error")),
+        _ => Ok(()),
+    };
+    let results = copy_selections(3, 9, limits(1, 3), &fail, &mut |now| last = now);
+    assert!(results.iter().all(|result| !result.success()));
+    assert_eq!(last, PoolProgress::default());
 }

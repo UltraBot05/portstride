@@ -25,7 +25,8 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
-    /// Files being staged, plus the group being committed, at one time.
+    /// Files being staged, plus the group being committed, at one time. A group
+    /// that waited too long is committed even if every worker is busy.
     pub(super) workers: usize,
     /// Workers to use before speed is known, at most `workers`.
     pub(super) start: usize,
@@ -76,7 +77,8 @@ enum Task {
 enum Event {
     Written(Slot, u64),
     Staged(Slot, Result<Box<Waiting>, Outcome>),
-    Finished(Slot, Outcome),
+    /// The file's size, and what became of it.
+    Finished(Slot, u64, Outcome),
     GroupDone,
 }
 
@@ -117,6 +119,7 @@ fn commit(group: Vec<Waiting>, cancel: &AtomicBool, hook: Hook, send: &dyn Fn(Ev
         .unwrap_or_else(|_| Err(io::Error::other("internal error")))
     });
     for ((slot, job, chain), staged) in places.drain(..).zip(group) {
+        let bytes = staged.bytes();
         let outcome = catch_unwind(AssertUnwindSafe(|| match &flushed {
             Ok(()) => job.commit_item(slot.1, &chain, staged, stop, hook),
             Err(error) => job.discard_item(staged, stop, error),
@@ -124,7 +127,7 @@ fn commit(group: Vec<Waiting>, cancel: &AtomicBool, hook: Hook, send: &dyn Fn(Ev
         .unwrap_or_else(|_| Outcome::crashed(true));
         // Close this job's folders before the result says that it is finished.
         drop(job);
-        send(Event::Finished(slot, outcome));
+        send(Event::Finished(slot, bytes, outcome));
     }
     send(Event::GroupDone);
 }
@@ -303,15 +306,19 @@ impl Coordinator<'_, '_> {
     }
     /// Start one item. False if none can start now.
     fn start_next(&mut self) -> bool {
-        let Some(slot) = self.next.filter(|_| !self.stopped) else {
-            return false;
-        };
         let limits = self.context.limits;
         if !self.has_free_worker()
             || self.waiting.len() + self.staging.len() >= limits.group_files + limits.workers
         {
             return false;
         }
+        // Opened only now, so that a missing folder cannot stop earlier files.
+        if self.next.is_none() {
+            self.next_job();
+        }
+        let Some(slot) = self.next.filter(|_| !self.stopped) else {
+            return false;
+        };
         if self.context.cancel.load(Ordering::Relaxed) {
             self.finish(slot, Outcome::Cancelled);
             return true;
@@ -353,11 +360,13 @@ impl Coordinator<'_, '_> {
     }
     fn advance(&mut self, slot: Slot) {
         let items = self.runs[&slot.0].outcomes.len();
-        if slot.1 + 1 < items {
-            self.next = Some((slot.0, slot.1 + 1));
-        } else {
-            self.next_job();
-        }
+        self.next = (slot.1 + 1 < items).then_some((slot.0, slot.1 + 1));
+    }
+    fn group_is_overdue(&self) -> bool {
+        self.committing == 0
+            && self
+                .waiting_since
+                .is_some_and(|since| since.elapsed() >= self.context.limits.longest_wait)
     }
     fn group_is_ready(&self, can_start: bool) -> bool {
         let limits = self.context.limits;
@@ -365,9 +374,7 @@ impl Coordinator<'_, '_> {
             && !self.waiting.is_empty()
             && (self.waiting.len() >= limits.group_files
                 || self.waiting.iter().map(|w| w.staged.bytes()).sum::<u64>() >= limits.group_bytes
-                || self
-                    .waiting_since
-                    .is_some_and(|since| since.elapsed() >= limits.longest_wait)
+                || self.group_is_overdue()
                 || (self.staging.is_empty() && !can_start))
     }
     fn commit_group(&mut self) {
@@ -399,8 +406,12 @@ impl Coordinator<'_, '_> {
                 self.waiting.push(*waiting);
             }
             Event::Staged(slot, Err(outcome)) => self.finish(slot, outcome),
-            Event::Finished(slot, outcome) => {
-                self.done.files_done += usize::from(outcome.is_committed());
+            Event::Finished(slot, bytes, outcome) => {
+                if outcome.is_committed() {
+                    self.done.files_done += 1;
+                } else {
+                    self.done.bytes_done = self.done.bytes_done.saturating_sub(bytes);
+                }
                 self.finish(slot, outcome);
             }
             Event::GroupDone => self.committing = 0,
@@ -413,10 +424,9 @@ impl Coordinator<'_, '_> {
         (self.progress)(self.done);
     }
     fn run(&mut self, events: &mpsc::Receiver<Event>) {
-        self.next_job();
         loop {
             // A full group goes first, so that finished files are saved promptly.
-            if self.group_is_ready(true) && self.has_free_worker() {
+            if self.group_is_overdue() || (self.group_is_ready(true) && self.has_free_worker()) {
                 self.commit_group();
             }
             if self.start_next() {
@@ -470,7 +480,8 @@ pub(super) fn run_jobs(
         .take(selections.len())
         .collect();
     std::thread::scope(|scope| {
-        for _ in 0..context.limits.workers.max(1) {
+        // One more than the workers, for a group that waited too long.
+        for _ in 0..=context.limits.workers.max(1) {
             let events = events.clone();
             let (queue, failed) = (&queue, &failed);
             let (cancel, hook) = (context.cancel, context.hook);

@@ -97,7 +97,12 @@ pub fn choose(
     Strategy {
         start: start.clamp(1, max),
         max,
-        group_files: share(OPEN_FILES_PER_GROUP_FILE, LARGEST_GROUP),
+        // A server may not save every file when asked through one of them.
+        group_files: if destination.local == Some(true) {
+            share(OPEN_FILES_PER_GROUP_FILE, LARGEST_GROUP)
+        } else {
+            1
+        },
         reasons,
     }
 }
@@ -270,7 +275,8 @@ mod tests {
 
     #[test]
     fn a_requested_number_overrides_the_drives_but_not_the_open_file_limit() {
-        let unknown = Device::unknown();
+        let mut unknown = Device::unknown();
+        unknown.local = Some(true);
         let with = |open_files, requested| {
             let strategy = choose(&MANY, &unknown, &unknown, open_files, requested);
             (strategy.start, strategy.max, strategy.group_files)
@@ -280,6 +286,19 @@ mod tests {
         assert_eq!(with(40, Some(16)), (1, 1, 1));
         assert_eq!(with(0, None), (1, 1, 1));
         assert_eq!(with(u64::MAX, Some(16)), (16, 16, 32));
+    }
+
+    #[test]
+    fn a_flush_is_shared_only_on_a_drive_known_to_be_local() {
+        let local = drive(Medium::Rotational, "disk1");
+        for (known, group) in [(Some(true), 32), (Some(false), 1), (None, 1)] {
+            let destination = Device {
+                local: known,
+                ..local.clone()
+            };
+            let strategy = choose(&MANY, &local, &destination, 10_000, Some(4));
+            assert_eq!((strategy.group_files, strategy.max), (group, 4));
+        }
     }
 
     fn tuner(start: usize, max: usize) -> Tuner {

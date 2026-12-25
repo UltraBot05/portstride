@@ -722,7 +722,7 @@ pub(super) fn stage_file(
         stop.check()?;
         hook("before_sync", &stage)?;
         // Hands the bytes to the drive. The group flush later makes them permanent.
-        fs::fsync(&stage)?;
+        hand_to_drive(&stage)?;
         hook("before_verify", &stage)?;
         (&stage).seek(SeekFrom::Start(0))?;
         let mut staged_hash = Sha256::new();
@@ -760,6 +760,23 @@ pub(super) fn stage_file(
     }
 }
 
+/// Every flush made by the tests: the file's inode, and whether it was a full one.
+#[cfg(test)]
+pub(super) static FLUSHES: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+fn hand_to_drive(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    FLUSHES
+        .lock()
+        .unwrap()
+        .push((file.metadata()?.ino(), false));
+    Ok(fs::fsync(file)?)
+}
+fn flush_drive(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    FLUSHES.lock().unwrap().push((file.metadata()?.ino(), true));
+    file.sync_all()
+}
+
 /// Ask the drive to save everything handed to it so far, once for the whole group.
 ///
 /// `sync_all` is `F_FULLFSYNC` on macOS, which covers data that `fsync` already sent
@@ -774,7 +791,7 @@ pub(super) fn flush_group(group: &mut [Staged]) -> io::Result<()> {
             return Err(io::Error::other("staged files are on different devices"));
         }
     }
-    first.stage.sync_all()?;
+    flush_drive(&first.stage)?;
     for staged in group {
         staged.progress.flushed = true;
     }
